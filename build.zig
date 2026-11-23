@@ -165,6 +165,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addCImport(b, platform_pty_mod, "c_posix_pty", "posix_pty.h", target.result.os.tag != .windows, &.{});
+    // Microsoft's ConPTY, embedded into pterm.exe (x86_64 Windows only; the
+    // files are only referenced there, so other targets embed nothing).
+    platform_pty_mod.addImport("conpty_embed", b.createModule(.{
+        .root_source_file = b.path("vendor/conpty/embed.zig"),
+    }));
 
     const platform_shell_mod = createModule(b, .{
         .root_source_file = b.path("src/platform/shell.zig"),

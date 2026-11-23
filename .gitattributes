@@ -1,0 +1,2 @@
+vendor/conpty/*.dll binary
+vendor/conpty/*.exe binary

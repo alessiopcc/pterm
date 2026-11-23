@@ -16,6 +16,7 @@
 // - https://learn.microsoft.com/en-us/windows/console/createpseudoconsole
 
 const std = @import("std");
+const builtin = @import("builtin");
 const win_args = @import("win_args.zig");
 const pio = @import("pio");
 const windows = std.os.windows;
@@ -123,12 +124,13 @@ extern "kernel32" fn DeleteProcThreadAttributeList(
     lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
 ) callconv(.c) void;
 
-// A newer ConPTY (conpty.dll + OpenConsole.exe from Microsoft's
-// Microsoft.Windows.Console.ConPTY package, as Windows Terminal uses) when it
-// sits next to pterm.exe; the Windows built-in one otherwise. The built-in
-// one drops mouse-mode requests (DECSET 1000-1006) made before the program
-// switches its console to VT input, so such programs (pi, for one) never get
-// wheel or click reports. A pseudoconsole must be resized and closed by the
+// Microsoft's ConPTY (conpty.dll + OpenConsole.exe from the
+// Microsoft.Windows.Console.ConPTY package, the one Windows Terminal ships),
+// embedded into pterm.exe and written to %LOCALAPPDATA%\pterm\conpty\<version>\
+// on first use; the Windows built-in one when that fails. The built-in one
+// drops mouse-mode requests (DECSET 1000-1006) made before the program switches
+// its console to VT input, so such programs (pi, for one) never get wheel or
+// click reports. A pseudoconsole must be resized and closed by the
 // implementation that created it, so the choice is made once.
 const CreateFn = *const fn (COORD, HANDLE, HANDLE, DWORD, *HPCON) callconv(.winapi) HRESULT;
 const ResizeFn = *const fn (HPCON, COORD) callconv(.winapi) HRESULT;
@@ -138,13 +140,14 @@ const PseudoConsoleApi = struct {
     create: CreateFn,
     resize: ResizeFn,
     close: CloseFn,
-    bundled: bool,
 };
 
 const HMODULE = windows.HMODULE;
 extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?HMODULE;
 extern "kernel32" fn GetProcAddress(module: HMODULE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GetModuleFileNameW(module: ?HMODULE, name: [*]u16, size: DWORD) callconv(.winapi) DWORD;
+
+/// Only the x86_64 build carries the files.
+const embedded = if (builtin.cpu.arch == .x86_64) @import("conpty_embed") else null;
 
 var pseudo_console_api: ?PseudoConsoleApi = null;
 
@@ -152,29 +155,52 @@ var pseudo_console_api: ?PseudoConsoleApi = null;
 /// thread) before any resize or close of a pseudoconsole.
 fn pseudoConsoleApi() PseudoConsoleApi {
     if (pseudo_console_api) |a| return a;
-    const a = loadBundledConpty() orelse PseudoConsoleApi{
-        .create = &CreatePseudoConsole,
-        .resize = &ResizePseudoConsole,
-        .close = &ClosePseudoConsole,
-        .bundled = false,
+    const a = if (loadEmbeddedConpty()) |a| blk: {
+        std.log.info("ConPTY: Microsoft ConPTY {s}", .{embedded.version});
+        break :blk a;
+    } else blk: {
+        std.log.info("ConPTY: Windows built-in", .{});
+        break :blk PseudoConsoleApi{
+            .create = &CreatePseudoConsole,
+            .resize = &ResizePseudoConsole,
+            .close = &ClosePseudoConsole,
+        };
     };
     pseudo_console_api = a;
-    std.log.info("ConPTY: {s}", .{if (a.bundled) "bundled conpty.dll" else "Windows built-in"});
     return a;
 }
 
-/// Load conpty.dll from pterm.exe's own folder (never the search path).
-fn loadBundledConpty() ?PseudoConsoleApi {
-    var buf: [1024]u16 = undefined;
-    const len = GetModuleFileNameW(null, &buf, buf.len);
-    if (len == 0 or len >= buf.len) return null;
-    var dir_end: usize = len;
-    while (dir_end > 0 and buf[dir_end - 1] != '\\' and buf[dir_end - 1] != '/') dir_end -= 1;
-    const name = std.unicode.utf8ToUtf16LeStringLiteral("conpty.dll");
-    if (dir_end + name.len + 1 > buf.len) return null;
-    @memcpy(buf[dir_end..][0..name.len], name);
-    buf[dir_end + name.len] = 0;
-    const module = LoadLibraryW(@ptrCast(&buf)) orelse return null;
+/// Write the embedded files to %LOCALAPPDATA%\pterm\conpty\<version>\ (when
+/// missing or different) and load conpty.dll from there by full path.
+/// conpty.dll starts OpenConsole.exe from its own folder.
+fn loadEmbeddedConpty() ?PseudoConsoleApi {
+    if (@TypeOf(embedded) == @TypeOf(null)) return null;
+    var env_buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&env_buf);
+    const local = pio.getEnvVarOwned(fba.allocator(), "LOCALAPPDATA") catch return null;
+    var dir_buf: [1024]u8 = undefined;
+    const dir_path = std.fmt.bufPrint(&dir_buf, "{s}\\pterm\\conpty\\{s}", .{ local, embedded.version }) catch return null;
+
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(pio.io, dir_path) catch return null;
+    const dir = cwd.openDir(pio.io, dir_path, .{}) catch return null;
+    defer dir.close(pio.io);
+    ensureFile(dir, "OpenConsole.exe", embedded.open_console_exe) catch |err| {
+        std.log.warn("ConPTY: cannot write OpenConsole.exe to {s}: {}", .{ dir_path, err });
+        return null;
+    };
+    ensureFile(dir, "conpty.dll", embedded.conpty_dll) catch |err| {
+        std.log.warn("ConPTY: cannot write conpty.dll to {s}: {}", .{ dir_path, err });
+        return null;
+    };
+    ensureFile(dir, "LICENSE.txt", embedded.license) catch {};
+
+    var path_buf: [1100]u8 = undefined;
+    const dll_path = std.fmt.bufPrint(&path_buf, "{s}\\conpty.dll", .{dir_path}) catch return null;
+    var wbuf: [1100:0]u16 = undefined;
+    const wlen = std.unicode.wtf8ToWtf16Le(&wbuf, dll_path) catch return null;
+    wbuf[wlen] = 0;
+    const module = LoadLibraryW(wbuf[0..wlen :0]) orelse return null;
     const create = GetProcAddress(module, "ConptyCreatePseudoConsole") orelse return null;
     const resize = GetProcAddress(module, "ConptyResizePseudoConsole") orelse return null;
     const close = GetProcAddress(module, "ConptyClosePseudoConsole") orelse return null;
@@ -182,8 +208,32 @@ fn loadBundledConpty() ?PseudoConsoleApi {
         .create = @ptrCast(@alignCast(create)),
         .resize = @ptrCast(@alignCast(resize)),
         .close = @ptrCast(@alignCast(close)),
-        .bundled = true,
     };
+}
+
+/// Make `name` in `dir` hold exactly `data`. Writes a per-process temp file
+/// and renames it into place, so a concurrent pterm never sees a partial file.
+/// A rename can fail while another pterm runs OpenConsole.exe; that is fine
+/// when the file in place already matches.
+fn ensureFile(dir: std.Io.Dir, name: []const u8, data: []const u8) !void {
+    if (sameContent(dir, name, data)) return;
+    var tmp_buf: [64]u8 = undefined;
+    const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.{d}.tmp", .{ name, windows.GetCurrentProcessId() });
+    try dir.writeFile(pio.io, .{ .sub_path = tmp, .data = data });
+    dir.rename(tmp, dir, name, pio.io) catch |err| {
+        dir.deleteFile(pio.io, tmp) catch {};
+        if (sameContent(dir, name, data)) return;
+        return err;
+    };
+}
+
+fn sameContent(dir: std.Io.Dir, name: []const u8, data: []const u8) bool {
+    const st = dir.statFile(pio.io, name, .{}) catch return false;
+    if (st.size != data.len) return false;
+    const buf = std.heap.page_allocator.alloc(u8, data.len + 1) catch return false;
+    defer std.heap.page_allocator.free(buf);
+    const got = dir.readFile(pio.io, name, buf) catch return false;
+    return std.mem.eql(u8, got, data);
 }
 
 extern "kernel32" fn CreateProcessW(
