@@ -50,7 +50,9 @@ fn sendMouseEvent(pd: *PaneData, event: mouse.MouseEvent) void {
 
 /// Convert pixel position to cell coordinates relative to the focused pane.
 /// Returns null if outside pane or metrics are zero.
-fn pixelToCell(app: *App, fb_x: i32, fb_y: i32) ?struct { col: u16, row: u16 } {
+const Cell = struct { col: u16, row: u16 };
+
+fn pixelToCell(app: *App, fb_x: i32, fb_y: i32) ?Cell {
     const active_tab = app.tab_manager.getActiveTab() orelse return null;
     const bounds = app.getEffectivePaneBounds(active_tab.focused_pane_id) orelse return null;
     if (!bounds.contains(fb_x, fb_y)) return null;
@@ -65,6 +67,17 @@ fn pixelToCell(app: *App, fb_x: i32, fb_y: i32) ?struct { col: u16, row: u16 } {
         .col = @intCast(@min(@as(u32, @intCast(rel_x)) / cw, 65535)),
         .row = @intCast(@min(@as(u32, @intCast(rel_y)) / ch, 65535)),
     };
+}
+
+/// Like pixelToCell, but a position outside the focused pane is clamped to
+/// its nearest cell, for a release after dragging out of the pane.
+fn clampedPixelToCell(app: *App, fb_x: i32, fb_y: i32) ?Cell {
+    const active_tab = app.tab_manager.getActiveTab() orelse return null;
+    const bounds = app.getEffectivePaneBounds(active_tab.focused_pane_id) orelse return null;
+    if (bounds.w == 0 or bounds.h == 0) return null;
+    const x = std.math.clamp(fb_x, bounds.x, bounds.x + @as(i32, @intCast(bounds.w)) - 1);
+    const y = std.math.clamp(fb_y, bounds.y, bounds.y + @as(i32, @intCast(bounds.h)) - 1);
+    return pixelToCell(app, x, y);
 }
 
 // Static state for config reload callback (FileWatcher callback has no context pointer).
@@ -250,18 +263,55 @@ pub fn scrollCallback(handle: *glfw.Window, _: f64, yoffset: f64) callconv(.c) v
 pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, action: glfw.Action, mods: glfw.Mods) callconv(.c) void {
     const app = Window.getUserPointer(App, handle) orelse return;
 
+    const btn: mouse.MouseButton = switch (button) {
+        .left => .left,
+        .right => .right,
+        .middle => .middle,
+        else => .none,
+    };
+    const idx: ?usize = switch (button) {
+        .left => 0,
+        .right => 1,
+        .middle => 2,
+        else => null,
+    };
+
+    // A release goes where its press went. A press that focused another pane
+    // was pterm's, so its release must be too, or pterm never sees the button
+    // come up and the click's pending selection follows the cursor.
+    if (action == .release) {
+        if (idx) |i| {
+            const to_app = app.mouse_press_to_app[i];
+            app.mouse_press_to_app[i] = false;
+            if (!to_app) {
+                app.handleMouseButton(button, action, mods);
+                return;
+            }
+            if (app.getFocusedPaneData()) |pd| {
+                if (isMouseForwardingActive(pd)) {
+                    const pos = app.cursorPos();
+                    if (clampedPixelToCell(app, @intFromFloat(pos[0]), @intFromFloat(pos[1]))) |cell| {
+                        sendMouseEvent(pd, .{
+                            .button = btn,
+                            .action = .release,
+                            .col = cell.col + 1,
+                            .row = cell.row + 1,
+                            .modifiers = .{ .shift = mods.shift, .alt = mods.alt, .ctrl = mods.control },
+                        });
+                        app.requestFrame();
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     if (app.getFocusedPaneData()) |pd| {
         if (isMouseForwardingActive(pd)) {
             const pos = app.cursorPos();
             const fb_x: i32 = @intFromFloat(pos[0]);
             const fb_y: i32 = @intFromFloat(pos[1]);
             if (pixelToCell(app, fb_x, fb_y)) |cell| {
-                const btn: mouse.MouseButton = switch (button) {
-                    .left => .left,
-                    .right => .right,
-                    .middle => .middle,
-                    else => .none,
-                };
                 const act: mouse.MouseAction = if (action == .release) .release else .press;
                 sendMouseEvent(pd, .{
                     .button = btn,
@@ -274,12 +324,18 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
                         .ctrl = mods.control,
                     },
                 });
+                if (action == .press) {
+                    if (idx) |i| app.mouse_press_to_app[i] = true;
+                }
                 app.requestFrame();
                 return; // Don't pass to UI handlers
             }
         }
     }
 
+    if (action == .press) {
+        if (idx) |i| app.mouse_press_to_app[i] = false;
+    }
     app.handleMouseButton(button, action, mods);
 }
 
