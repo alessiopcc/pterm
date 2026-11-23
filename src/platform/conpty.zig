@@ -84,16 +84,16 @@ extern "kernel32" fn CreatePseudoConsole(
     hOutput: HANDLE,
     dwFlags: DWORD,
     phPC: *HPCON,
-) callconv(.c) HRESULT;
+) callconv(.winapi) HRESULT;
 
 extern "kernel32" fn ResizePseudoConsole(
     hPC: HPCON,
     size: COORD,
-) callconv(.c) HRESULT;
+) callconv(.winapi) HRESULT;
 
 extern "kernel32" fn ClosePseudoConsole(
     hPC: HPCON,
-) callconv(.c) void;
+) callconv(.winapi) void;
 
 extern "kernel32" fn CreatePipe(
     hReadPipe: *HANDLE,
@@ -122,6 +122,69 @@ extern "kernel32" fn UpdateProcThreadAttribute(
 extern "kernel32" fn DeleteProcThreadAttributeList(
     lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
 ) callconv(.c) void;
+
+// A newer ConPTY (conpty.dll + OpenConsole.exe from Microsoft's
+// Microsoft.Windows.Console.ConPTY package, as Windows Terminal uses) when it
+// sits next to pterm.exe; the Windows built-in one otherwise. The built-in
+// one drops mouse-mode requests (DECSET 1000-1006) made before the program
+// switches its console to VT input, so such programs (pi, for one) never get
+// wheel or click reports. A pseudoconsole must be resized and closed by the
+// implementation that created it, so the choice is made once.
+const CreateFn = *const fn (COORD, HANDLE, HANDLE, DWORD, *HPCON) callconv(.winapi) HRESULT;
+const ResizeFn = *const fn (HPCON, COORD) callconv(.winapi) HRESULT;
+const CloseFn = *const fn (HPCON) callconv(.winapi) void;
+
+const PseudoConsoleApi = struct {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+    bundled: bool,
+};
+
+const HMODULE = windows.HMODULE;
+extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?HMODULE;
+extern "kernel32" fn GetProcAddress(module: HMODULE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetModuleFileNameW(module: ?HMODULE, name: [*]u16, size: DWORD) callconv(.winapi) DWORD;
+
+var pseudo_console_api: ?PseudoConsoleApi = null;
+
+/// Pick the ConPTY implementation on first use. Called from spawn (main
+/// thread) before any resize or close of a pseudoconsole.
+fn pseudoConsoleApi() PseudoConsoleApi {
+    if (pseudo_console_api) |a| return a;
+    const a = loadBundledConpty() orelse PseudoConsoleApi{
+        .create = &CreatePseudoConsole,
+        .resize = &ResizePseudoConsole,
+        .close = &ClosePseudoConsole,
+        .bundled = false,
+    };
+    pseudo_console_api = a;
+    std.log.info("ConPTY: {s}", .{if (a.bundled) "bundled conpty.dll" else "Windows built-in"});
+    return a;
+}
+
+/// Load conpty.dll from pterm.exe's own folder (never the search path).
+fn loadBundledConpty() ?PseudoConsoleApi {
+    var buf: [1024]u16 = undefined;
+    const len = GetModuleFileNameW(null, &buf, buf.len);
+    if (len == 0 or len >= buf.len) return null;
+    var dir_end: usize = len;
+    while (dir_end > 0 and buf[dir_end - 1] != '\\' and buf[dir_end - 1] != '/') dir_end -= 1;
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("conpty.dll");
+    if (dir_end + name.len + 1 > buf.len) return null;
+    @memcpy(buf[dir_end..][0..name.len], name);
+    buf[dir_end + name.len] = 0;
+    const module = LoadLibraryW(@ptrCast(&buf)) orelse return null;
+    const create = GetProcAddress(module, "ConptyCreatePseudoConsole") orelse return null;
+    const resize = GetProcAddress(module, "ConptyResizePseudoConsole") orelse return null;
+    const close = GetProcAddress(module, "ConptyClosePseudoConsole") orelse return null;
+    return .{
+        .create = @ptrCast(@alignCast(create)),
+        .resize = @ptrCast(@alignCast(resize)),
+        .close = @ptrCast(@alignCast(close)),
+        .bundled = true,
+    };
+}
 
 extern "kernel32" fn CreateProcessW(
     lpApplicationName: ?[*:0]const u16,
@@ -272,7 +335,7 @@ pub const ConPty = struct {
         };
 
         var hpc: HPCON = INVALID_HANDLE_VALUE;
-        const hr = CreatePseudoConsole(size, input_read, output_write, 0, &hpc);
+        const hr = pseudoConsoleApi().create(size, input_read, output_write, 0, &hpc);
         if (hr < 0) {
             return ConPtyError.CreatePseudoConsoleFailed;
         }
@@ -447,7 +510,7 @@ pub const ConPty = struct {
             .X = @intCast(cols),
             .Y = @intCast(rows),
         };
-        const hr = ResizePseudoConsole(self.hpc, size);
+        const hr = pseudoConsoleApi().resize(self.hpc, size);
         if (hr < 0) {
             return ConPtyError.ResizeFailed;
         }
@@ -575,13 +638,13 @@ pub const ConPty = struct {
         const hpc_copy = self.hpc;
         const close_thread = std.Thread.spawn(.{}, struct {
             fn run(hpc: HPCON) void {
-                ClosePseudoConsole(hpc);
+                pseudoConsoleApi().close(hpc);
             }
         }.run, .{hpc_copy}) catch blk: {
             // Fallback: close synchronously to avoid infinite hang in the drain loop.
             // This may deadlock under heavy I/O, but that is preferable to a guaranteed
             // infinite hang when no thread is available to break the pipe.
-            ClosePseudoConsole(hpc_copy);
+            pseudoConsoleApi().close(hpc_copy);
             self.hpc = INVALID_HANDLE_VALUE;
             break :blk null;
         };

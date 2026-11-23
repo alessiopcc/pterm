@@ -52,12 +52,30 @@ jobs:
       - name: Unit tests
         run: zig build test
 
+      - name: Fetch ConPTY
+        # Microsoft's ConPTY (conpty.dll + OpenConsole.exe), the one Windows
+        # Terminal ships. pterm uses it when it sits next to pterm.exe: the
+        # Windows built-in ConPTY drops mouse-mode requests a program makes
+        # before switching its console to VT input (pi, for one), so those
+        # programs never get wheel or click reports. Pinned and hash-checked.
+        shell: bash
+        run: |
+          CONPTY_VERSION=1.25.261109001
+          CONPTY_SHA256=3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09
+          curl -fsSL --retry 3 -o conpty.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/${CONPTY_VERSION}/microsoft.windows.console.conpty.${CONPTY_VERSION}.nupkg"
+          echo "${CONPTY_SHA256}  conpty.nupkg" | sha256sum -c -
+          7z e -y -oconpty conpty.nupkg runtimes/win-x64/native/conpty.dll build/native/runtimes/x64/OpenConsole.exe
+          cp packaging/conpty/LICENSE.txt conpty/LICENSE-conpty.txt
+          ls -la conpty
+          test -f conpty/conpty.dll && test -f conpty/OpenConsole.exe
+
       - name: Create portable .zip
         shell: bash
         run: |
           mkdir -p release
           cp zig-out/bin/pterm.exe release/
           cp LICENSE release/
+          cp conpty/* release/
           cd release && 7z a ../pterm-${{ steps.version.outputs.VERSION }}-windows-x86_64.zip *
 
       - name: Note on PDB debug symbols
@@ -72,6 +90,7 @@ jobs:
         run: |
           dotnet tool install --global wix --version 4.*
           cp zig-out/bin/pterm.exe packaging/wix/
+          cp conpty/* packaging/wix/
           cd packaging/wix
           wix build pterm.wxs -d Version=${{ steps.version.outputs.VERSION }} -d SourceDir=. -out ../../pterm-${{ steps.version.outputs.VERSION }}-windows-x86_64.msi
 
