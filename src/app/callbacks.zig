@@ -22,6 +22,7 @@ const theme_mod = @import("theme");
 const watcher_mod = @import("watcher");
 const FileWatcher = watcher_mod.FileWatcher;
 const mouse = @import("mouse");
+const clipboard_files = @import("clipboard_files");
 const layout_mod = @import("layout");
 const tree_ops = layout_mod.tree_ops;
 const render_state = @import("render_state");
@@ -348,6 +349,48 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
         if (idx) |i| app.mouse_press[i] = null;
     }
     app.handleMouseButton(button, action, mods);
+}
+
+/// Files dropped on the window: paste their paths (quoted where needed) into
+/// the pane under the cursor, and focus it, as if typed.
+pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) callconv(.c) void {
+    const app = Window.getUserPointer(App, handle) orelse return;
+    if (count <= 0) return;
+    const n: usize = @intCast(count);
+
+    const views = app.allocator.alloc([]const u8, n) catch return;
+    defer app.allocator.free(views);
+    for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
+    const text = clipboard_files.pathsForPaste(app.allocator, views, .native) catch return;
+    defer app.allocator.free(text);
+
+    const pos = app.cursorPos();
+    const pane_id = paneAt(app, @intFromFloat(pos[0]), @intFromFloat(pos[1])) orelse blk: {
+        const tab = app.tab_manager.getActiveTab() orelse return;
+        break :blk tab.focused_pane_id;
+    };
+    const pd = app.pane_data.get(pane_id) orelse return;
+    if (app.tab_manager.getActiveTab()) |tab| {
+        if (!app.tab_manager.agent_mode_active) tab.focused_pane_id = pane_id;
+    }
+    pd.surface.pasteText(text);
+    app.requestFrame();
+}
+
+/// The visible pane at a window position, if any.
+fn paneAt(app: *App, fb_x: i32, fb_y: i32) ?u32 {
+    if (app.tab_manager.agent_mode_active) {
+        const src = app.tab_manager.agent_source orelse return null;
+        return src.pane_id;
+    }
+    const tab = app.tab_manager.getActiveTab() orelse return null;
+    const leaves = tree_ops.collectLeaves(tab.root, app.allocator) catch return null;
+    defer app.allocator.free(leaves);
+    for (leaves) |pid| {
+        const bounds = app.getEffectivePaneBounds(pid) orelse continue;
+        if (bounds.contains(fb_x, fb_y)) return pid;
+    }
+    return null;
 }
 
 pub fn cursorPosCallback(handle: *glfw.Window, xpos: f64, ypos: f64) callconv(.c) void {

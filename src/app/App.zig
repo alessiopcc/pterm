@@ -637,6 +637,7 @@ pub const App = struct {
             .mouse_button_callback = callbacks.mouseButtonCallback,
             .cursor_pos_callback = callbacks.cursorPosCallback,
             .content_scale_callback = callbacks.contentScaleCallback,
+            .drop_callback = callbacks.dropCallback,
         });
 
         // Activate --layout preset BEFORE starting the render thread to avoid

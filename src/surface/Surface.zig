@@ -31,6 +31,7 @@ const config_mod = @import("config");
 const keybindings = @import("keybindings");
 const theme_mod = @import("theme");
 const selection_mod = @import("selection");
+const clipboard_files = @import("clipboard_files");
 
 const TermIO = termio_mod.TermIO;
 const Renderer = renderer_mod.Renderer;
@@ -715,9 +716,19 @@ pub const Surface = struct {
     /// When bracketed paste mode (DEC 2004) is active, wraps the pasted
     /// text in \e[200~ ... \e[201~ so the shell treats it as a single
     /// paste event rather than executing each line individually.
+    /// A clipboard with files (copied in a file manager) or an image instead
+    /// of text pastes the files' paths, or the path of a PNG the image was
+    /// saved to.
     pub fn pasteFromClipboard(self: *Surface) void {
-        const raw = glfw.getClipboardString(self.window.handle) orelse return;
+        if (glfw.getClipboardString(self.window.handle)) |text| return self.pasteText(text);
+        const paths = clipboard_files.clipboardAsPathText(self.allocator) orelse return;
+        defer self.allocator.free(paths);
+        self.pasteText(paths);
+    }
 
+    /// Send `raw` to the program as a paste (bracketed when it asked for
+    /// that), as if it came from the clipboard.
+    pub fn pasteText(self: *Surface, raw: []const u8) void {
         const snapshot = self.termio.lockTerminal();
         const bracketed = @constCast(snapshot).isBracketedPasteEnabled();
         self.termio.unlockTerminal();

@@ -29,6 +29,7 @@ pub const Callbacks = struct {
     content_scale_callback: ?glfw.WindowContentScaleFn = null,
     mouse_button_callback: ?glfw.MouseButtonFn = null,
     cursor_pos_callback: ?glfw.CursorPosFn = null,
+    drop_callback: ?glfw.DropFn = null,
 };
 
 pub const Window = struct {
@@ -152,6 +153,7 @@ pub const Window = struct {
         if (cbs.content_scale_callback) |cb| _ = self.handle.setContentScaleCallback(cb);
         if (cbs.mouse_button_callback) |cb| _ = self.handle.setMouseButtonCallback(cb);
         if (cbs.cursor_pos_callback) |cb| _ = self.handle.setCursorPosCallback(cb);
+        if (cbs.drop_callback) |cb| _ = self.handle.setDropCallback(cb);
     }
 
     /// Set the user pointer for GLFW callback context.
