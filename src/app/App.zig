@@ -93,6 +93,13 @@ const ConfirmPrompt = layout_mod.ConfirmPrompt.ConfirmPrompt;
 const ShellPickerColors = layout_mod.ShellPicker.ShellPickerColors;
 const ShellInfo = shell_mod.ShellInfo;
 
+/// A mouse press sent to a pane's app: the pane and the 0-based cell.
+pub const MousePress = struct {
+    pane_id: u32,
+    col: u16,
+    row: u16,
+};
+
 pub const AppOptions = struct {
     perf_logging: bool = false,
     debug_keys: bool = false,
@@ -359,9 +366,9 @@ pub const App = struct {
     /// reuses the split's memory (close promoting a nested split) changes them.
     border_drag_children: [2]?*PaneNode = .{ null, null },
     /// Per mouse button (left, right, middle): the pane whose app got its
-    /// press, or null when pterm handled it. The release goes the same way,
-    /// even when focus has changed since.
-    mouse_press_pane: [3]?u32 = .{ null, null, null },
+    /// press and the cell it was at, or null when pterm handled it. The
+    /// release goes the same way, even when focus has changed since.
+    mouse_press: [3]?MousePress = .{ null, null, null },
 
     // Window drag from the title bar. Windows hands the drag to the OS; other
     // platforms move the window by hand once the cursor passes a threshold.

@@ -134,6 +134,64 @@ test "ConPTY specific: creation with different sizes" {
     }
 }
 
+test "ConPTY specific: uses Microsoft's ConPTY on x86_64" {
+    if (comptime builtin.os.tag != .windows or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    Pty.testing.resetEmbeddedApi();
+    defer Pty.testing.resetEmbeddedApi();
+
+    var p = try Pty.init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer p.deinit();
+    // The Windows built-in ConPTY drops mouse modes some apps request, so
+    // falling back to it silently would bring that back.
+    try testing.expect(p.usesEmbeddedConpty());
+    try p.spawn("cmd.exe", null, null);
+    try p.resize(100, 30);
+}
+
+/// Stands in for a Microsoft ConPTY that loads but can't create a console.
+const FailingConpty = if (builtin.os.tag == .windows) struct {
+    const T = Pty.testing;
+    var creates: u32 = 0;
+    var resizes: u32 = 0;
+    var closes: u32 = 0;
+
+    fn create(_: T.Coord, _: T.Handle, _: T.Handle, _: T.Dword, _: *T.Hpcon) callconv(.winapi) T.Hresult {
+        creates += 1;
+        return @bitCast(@as(u32, 0x80004005)); // E_FAIL
+    }
+    fn resize(_: T.Hpcon, _: T.Coord) callconv(.winapi) T.Hresult {
+        resizes += 1;
+        return 0;
+    }
+    fn close(_: T.Hpcon) callconv(.winapi) void {
+        closes += 1;
+    }
+    const api = T.Api{ .create = &create, .resize = &resize, .close = &close };
+} else void;
+
+test "ConPTY specific: falls back to the built-in ConPTY when Microsoft's fails" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    Pty.testing.setEmbeddedApi(FailingConpty.api);
+    defer Pty.testing.resetEmbeddedApi();
+
+    var p = try Pty.init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    try testing.expectEqual(@as(u32, 1), FailingConpty.creates);
+    try testing.expect(!p.usesEmbeddedConpty());
+    try p.spawn("cmd.exe", null, null);
+    try p.resize(100, 30);
+    p.deinit();
+    // Resize and close went to the implementation that created the console.
+    try testing.expectEqual(@as(u32, 0), FailingConpty.resizes);
+    try testing.expectEqual(@as(u32, 0), FailingConpty.closes);
+
+    // Later consoles don't try it again.
+    var q = try Pty.init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer q.deinit();
+    try testing.expectEqual(@as(u32, 1), FailingConpty.creates);
+    try testing.expect(!q.usesEmbeddedConpty());
+    try q.spawn("cmd.exe", null, null);
+}
+
 test "Posix PTY specific: creation with different sizes" {
     if (comptime builtin.os.tag == .windows) {
         // This test only runs on Unix

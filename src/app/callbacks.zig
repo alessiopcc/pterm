@@ -281,28 +281,29 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
     // A release goes where its press went. A press that focused another pane
     // was pterm's, so its release must be too, or pterm never sees the button
     // come up and the click's pending selection follows the cursor. A press
-    // sent to an app releases in that app's pane, even if focus moved since.
+    // sent to an app releases in that app's pane, even if focus moved since;
+    // at the press's cell when the pane isn't on screen any more (another
+    // tab, or hidden by zoom).
     if (action == .release) {
         if (idx) |i| {
-            const press_pane = app.mouse_press_pane[i];
-            app.mouse_press_pane[i] = null;
-            const pane_id = press_pane orelse {
+            const press = app.mouse_press[i] orelse {
                 app.handleMouseButton(button, action, mods);
                 return;
             };
-            if (app.pane_data.get(pane_id)) |pd| {
+            app.mouse_press[i] = null;
+            if (app.pane_data.get(press.pane_id)) |pd| {
                 if (isMouseForwardingActive(pd)) {
                     const pos = app.cursorPos();
-                    if (paneCell(app, pane_id, pd, @intFromFloat(pos[0]), @intFromFloat(pos[1]), true)) |cell| {
-                        sendMouseEvent(pd, .{
-                            .button = btn,
-                            .action = .release,
-                            .col = cell.col + 1,
-                            .row = cell.row + 1,
-                            .modifiers = .{ .shift = mods.shift, .alt = mods.alt, .ctrl = mods.control },
-                        });
-                        app.requestFrame();
-                    }
+                    const cell = paneCell(app, press.pane_id, pd, @intFromFloat(pos[0]), @intFromFloat(pos[1]), true) orelse
+                        Cell{ .col = press.col, .row = press.row };
+                    sendMouseEvent(pd, .{
+                        .button = btn,
+                        .action = .release,
+                        .col = cell.col + 1,
+                        .row = cell.row + 1,
+                        .modifiers = .{ .shift = mods.shift, .alt = mods.alt, .ctrl = mods.control },
+                    });
+                    app.requestFrame();
                 }
             }
             return;
@@ -328,7 +329,7 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
                     },
                 });
                 if (action == .press) {
-                    if (idx) |i| app.mouse_press_pane[i] = pd.pane_id;
+                    if (idx) |i| app.mouse_press[i] = .{ .pane_id = pd.pane_id, .col = cell.col, .row = cell.row };
                 }
                 app.requestFrame();
                 return; // Don't pass to UI handlers
@@ -337,7 +338,7 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
     }
 
     if (action == .press) {
-        if (idx) |i| app.mouse_press_pane[i] = null;
+        if (idx) |i| app.mouse_press[i] = null;
     }
     app.handleMouseButton(button, action, mods);
 }

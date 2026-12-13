@@ -363,6 +363,34 @@ pub const ConPty = struct {
     allocator: std.mem.Allocator,
     config: @import("pty.zig").PtyConfig,
 
+    /// Whether this console runs on Microsoft's ConPTY rather than the
+    /// Windows built-in one.
+    pub fn usesEmbeddedConpty(self: *const ConPty) bool {
+        return self.api.create != builtin_api.create;
+    }
+
+    /// For tests: stand in for Microsoft's ConPTY.
+    pub const testing = struct {
+        pub const Api = PseudoConsoleApi;
+        pub const Coord = COORD;
+        pub const Handle = HANDLE;
+        pub const Hpcon = HPCON;
+        pub const Hresult = HRESULT;
+        pub const Dword = DWORD;
+
+        /// Use `api` as Microsoft's ConPTY for the next consoles (null: none).
+        pub fn setEmbeddedApi(api: ?PseudoConsoleApi) void {
+            embedded_tried = true;
+            embedded_api = api;
+        }
+
+        /// Load Microsoft's ConPTY again on the next console.
+        pub fn resetEmbeddedApi() void {
+            embedded_tried = false;
+            embedded_api = null;
+        }
+    };
+
     pub fn init(allocator: std.mem.Allocator, config: @import("pty.zig").PtyConfig) ConPtyError!ConPty {
         // Create pipe pairs for ConPTY I/O
         var input_read: HANDLE = INVALID_HANDLE_VALUE;
