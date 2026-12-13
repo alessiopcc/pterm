@@ -63,17 +63,22 @@ fn paneCell(app: *App, pane_id: u32, pd: *PaneData, fb_x: i32, fb_y: i32, clamp:
     const ch: i32 = @intFromFloat(m.cell_height);
     if (cw <= 0 or ch <= 0) return null;
 
+    const pad: i32 = @intFromFloat(app.config.grid_padding());
+    return clampToGrid(pd, @divFloor(fb_x - bounds.x - pad, cw), @divFloor(fb_y - bounds.y - pad, ch));
+}
+
+/// The cell nearest to (col, row) in the pane's current terminal grid; null
+/// when the grid is empty. Must be called without the terminal lock held.
+fn clampToGrid(pd: *PaneData, col: i32, row: i32) ?Cell {
     const snapshot = pd.termio.lockTerminal();
     const screen = @constCast(snapshot).getScreens().active;
     const cols: i32 = @intCast(screen.pages.cols);
     const rows: i32 = @intCast(screen.pages.rows);
     pd.termio.unlockTerminal();
     if (cols == 0 or rows == 0) return null;
-
-    const pad: i32 = @intFromFloat(app.config.grid_padding());
-    const col = std.math.clamp(@divFloor(fb_x - bounds.x - pad, cw), 0, cols - 1);
-    const row = std.math.clamp(@divFloor(fb_y - bounds.y - pad, ch), 0, rows - 1);
-    return .{ .col = @intCast(@min(col, 65535)), .row = @intCast(@min(row, 65535)) };
+    const c = std.math.clamp(col, 0, cols - 1);
+    const r = std.math.clamp(row, 0, rows - 1);
+    return .{ .col = @intCast(@min(c, 65535)), .row = @intCast(@min(r, 65535)) };
 }
 
 /// paneCell for the focused pane, whose data is `pd`.
@@ -294,8 +299,10 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
             if (app.pane_data.get(press.pane_id)) |pd| {
                 if (isMouseForwardingActive(pd)) {
                     const pos = app.cursorPos();
+                    // The pane may have shrunk since the press, so keep the
+                    // saved cell inside its grid.
                     const cell = paneCell(app, press.pane_id, pd, @intFromFloat(pos[0]), @intFromFloat(pos[1]), true) orelse
-                        Cell{ .col = press.col, .row = press.row };
+                        clampToGrid(pd, press.col, press.row) orelse Cell{ .col = 0, .row = 0 };
                     sendMouseEvent(pd, .{
                         .button = btn,
                         .action = .release,
