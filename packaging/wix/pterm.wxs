@@ -25,6 +25,10 @@
         <Component Id="PTermExeComponent" Guid="a1b2c3d4-e5f6-7890-abcd-ef1234567890">
           <File Id="PTermExe" Source="$(var.SourceDir)\pterm.exe" KeyPath="yes" />
         </Component>
+        <!-- License of Microsoft's ConPTY, which pterm.exe embeds. -->
+        <Component Id="ConptyLicenseComponent" Guid="ec26534d-8195-4261-84a8-f3a154dc8a6a">
+          <File Id="ConptyLicense" Source="$(var.SourceDir)\LICENSE-conpty.txt" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -64,6 +68,7 @@
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <ComponentRef Id="PTermExeComponent" />
+      <ComponentRef Id="ConptyLicenseComponent" />
     </ComponentGroup>
 
     <Icon Id="PTermIcon.exe" SourceFile="$(var.SourceDir)\pterm.exe" />

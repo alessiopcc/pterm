@@ -16,6 +16,7 @@
 // - https://learn.microsoft.com/en-us/windows/console/createpseudoconsole
 
 const std = @import("std");
+const builtin = @import("builtin");
 const win_args = @import("win_args.zig");
 const pio = @import("pio");
 const windows = std.os.windows;
@@ -84,16 +85,16 @@ extern "kernel32" fn CreatePseudoConsole(
     hOutput: HANDLE,
     dwFlags: DWORD,
     phPC: *HPCON,
-) callconv(.c) HRESULT;
+) callconv(.winapi) HRESULT;
 
 extern "kernel32" fn ResizePseudoConsole(
     hPC: HPCON,
     size: COORD,
-) callconv(.c) HRESULT;
+) callconv(.winapi) HRESULT;
 
 extern "kernel32" fn ClosePseudoConsole(
     hPC: HPCON,
-) callconv(.c) void;
+) callconv(.winapi) void;
 
 extern "kernel32" fn CreatePipe(
     hReadPipe: *HANDLE,
@@ -122,6 +123,129 @@ extern "kernel32" fn UpdateProcThreadAttribute(
 extern "kernel32" fn DeleteProcThreadAttributeList(
     lpAttributeList: LPPROC_THREAD_ATTRIBUTE_LIST,
 ) callconv(.c) void;
+
+// Microsoft's ConPTY (conpty.dll + OpenConsole.exe from the
+// Microsoft.Windows.Console.ConPTY package, the one Windows Terminal ships),
+// embedded into pterm.exe and written to %LOCALAPPDATA%\pterm\conpty\<version>\
+// on first use; the Windows built-in one when that fails. The built-in one
+// drops mouse-mode requests (DECSET 1000-1006) made before the program switches
+// its console to VT input, so such programs (pi, for one) never get wheel or
+// click reports. A pseudoconsole must be resized and closed by the
+// implementation that created it, so each ConPty keeps the one it used.
+const CreateFn = *const fn (COORD, HANDLE, HANDLE, DWORD, *HPCON) callconv(.winapi) HRESULT;
+const ResizeFn = *const fn (HPCON, COORD) callconv(.winapi) HRESULT;
+const CloseFn = *const fn (HPCON) callconv(.winapi) void;
+
+const PseudoConsoleApi = struct {
+    create: CreateFn,
+    resize: ResizeFn,
+    close: CloseFn,
+};
+
+const HMODULE = windows.HMODULE;
+extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?HMODULE;
+extern "kernel32" fn GetProcAddress(module: HMODULE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+
+/// Only the x86_64 build carries the files.
+const has_embedded = builtin.cpu.arch == .x86_64;
+const embedded = if (has_embedded) @import("conpty_embed") else null;
+
+const builtin_api = PseudoConsoleApi{
+    .create = &CreatePseudoConsole,
+    .resize = &ResizePseudoConsole,
+    .close = &ClosePseudoConsole,
+};
+
+var embedded_api: ?PseudoConsoleApi = null;
+var embedded_tried = false;
+
+/// Microsoft's ConPTY, loaded on first use; null when this build doesn't
+/// carry it, it can't be loaded, or it failed to create a pseudoconsole.
+/// Called only from ConPty.init (main thread).
+fn embeddedApi() ?PseudoConsoleApi {
+    if (comptime !has_embedded) return null;
+    if (!embedded_tried) {
+        embedded_tried = true;
+        embedded_api = loadEmbeddedConpty();
+        if (embedded_api != null) {
+            std.log.info("ConPTY: Microsoft ConPTY {s}", .{embedded.version});
+        } else {
+            std.log.info("ConPTY: Windows built-in", .{});
+        }
+    }
+    return embedded_api;
+}
+
+/// Write the embedded files to %LOCALAPPDATA%\pterm\conpty\<version>\ (when
+/// missing or different) and load conpty.dll from there by full path.
+/// conpty.dll starts OpenConsole.exe from its own folder.
+fn loadEmbeddedConpty() ?PseudoConsoleApi {
+    if (@TypeOf(embedded) == @TypeOf(null)) return null;
+    var env_buf: [1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&env_buf);
+    const local = pio.getEnvVarOwned(fba.allocator(), "LOCALAPPDATA") catch return null;
+    var dir_buf: [1024]u8 = undefined;
+    const dir_path = std.fmt.bufPrint(&dir_buf, "{s}\\pterm\\conpty\\{s}", .{ local, embedded.version }) catch return null;
+
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(pio.io, dir_path) catch return null;
+    const dir = cwd.openDir(pio.io, dir_path, .{}) catch return null;
+    defer dir.close(pio.io);
+    ensureFile(dir, "OpenConsole.exe", embedded.open_console_exe) catch |err| {
+        std.log.warn("ConPTY: cannot write OpenConsole.exe to {s}: {}", .{ dir_path, err });
+        return null;
+    };
+    ensureFile(dir, "conpty.dll", embedded.conpty_dll) catch |err| {
+        std.log.warn("ConPTY: cannot write conpty.dll to {s}: {}", .{ dir_path, err });
+        return null;
+    };
+    ensureFile(dir, "LICENSE.txt", embedded.license) catch {};
+
+    var path_buf: [1100]u8 = undefined;
+    const dll_path = std.fmt.bufPrint(&path_buf, "{s}\\conpty.dll", .{dir_path}) catch return null;
+    var wbuf: [1100:0]u16 = undefined;
+    const wlen = std.unicode.wtf8ToWtf16Le(&wbuf, dll_path) catch return null;
+    wbuf[wlen] = 0;
+    const module = LoadLibraryW(wbuf[0..wlen :0]) orelse return null;
+    const create = GetProcAddress(module, "ConptyCreatePseudoConsole") orelse return null;
+    const resize = GetProcAddress(module, "ConptyResizePseudoConsole") orelse return null;
+    const close = GetProcAddress(module, "ConptyClosePseudoConsole") orelse return null;
+    return .{
+        .create = @ptrCast(@alignCast(create)),
+        .resize = @ptrCast(@alignCast(resize)),
+        .close = @ptrCast(@alignCast(close)),
+    };
+}
+
+/// Make `name` in `dir` hold exactly `data`. Writes a per-process temp file
+/// and renames it into place, so a concurrent pterm never sees a partial file.
+/// A rename can fail while another pterm runs OpenConsole.exe; that is fine
+/// when the file in place already matches.
+fn ensureFile(dir: std.Io.Dir, name: []const u8, data: []const u8) !void {
+    if (sameContent(dir, name, data)) return;
+    var tmp_buf: [64]u8 = undefined;
+    const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.{d}.tmp", .{ name, windows.GetCurrentProcessId() });
+    // A failed write can leave part of the file; the name has the process id,
+    // so nothing else would ever remove it.
+    dir.writeFile(pio.io, .{ .sub_path = tmp, .data = data }) catch |err| {
+        dir.deleteFile(pio.io, tmp) catch {};
+        return err;
+    };
+    dir.rename(tmp, dir, name, pio.io) catch |err| {
+        dir.deleteFile(pio.io, tmp) catch {};
+        if (sameContent(dir, name, data)) return;
+        return err;
+    };
+}
+
+fn sameContent(dir: std.Io.Dir, name: []const u8, data: []const u8) bool {
+    const st = dir.statFile(pio.io, name, .{}) catch return false;
+    if (st.size != data.len) return false;
+    const buf = std.heap.page_allocator.alloc(u8, data.len + 1) catch return false;
+    defer std.heap.page_allocator.free(buf);
+    const got = dir.readFile(pio.io, name, buf) catch return false;
+    return std.mem.eql(u8, got, data);
+}
 
 extern "kernel32" fn CreateProcessW(
     lpApplicationName: ?[*:0]const u16,
@@ -232,6 +356,9 @@ pub const ConPtyError = error{
 /// Windows ConPTY pseudo-terminal backend.
 pub const ConPty = struct {
     hpc: HPCON,
+    /// The implementation that created `hpc`, which must also resize and
+    /// close it.
+    api: PseudoConsoleApi,
     /// Write to this handle to send input to the child process.
     input_write: HANDLE,
     /// Read from this handle to receive output from the child process.
@@ -240,6 +367,34 @@ pub const ConPty = struct {
     attribute_list_buf: ?[]u8,
     allocator: std.mem.Allocator,
     config: @import("pty.zig").PtyConfig,
+
+    /// Whether this console runs on Microsoft's ConPTY rather than the
+    /// Windows built-in one.
+    pub fn usesEmbeddedConpty(self: *const ConPty) bool {
+        return self.api.create != builtin_api.create;
+    }
+
+    /// For tests: stand in for Microsoft's ConPTY.
+    pub const testing = struct {
+        pub const Api = PseudoConsoleApi;
+        pub const Coord = COORD;
+        pub const Handle = HANDLE;
+        pub const Hpcon = HPCON;
+        pub const Hresult = HRESULT;
+        pub const Dword = DWORD;
+
+        /// Use `api` as Microsoft's ConPTY for the next consoles (null: none).
+        pub fn setEmbeddedApi(api: ?PseudoConsoleApi) void {
+            embedded_tried = true;
+            embedded_api = api;
+        }
+
+        /// Load Microsoft's ConPTY again on the next console.
+        pub fn resetEmbeddedApi() void {
+            embedded_tried = false;
+            embedded_api = null;
+        }
+    };
 
     pub fn init(allocator: std.mem.Allocator, config: @import("pty.zig").PtyConfig) ConPtyError!ConPty {
         // Create pipe pairs for ConPTY I/O
@@ -271,8 +426,22 @@ pub const ConPty = struct {
             .Y = @intCast(@max(@as(u16, 1), config.rows)),
         };
 
+        // Microsoft's ConPTY when available, else (or when it can't create
+        // one, e.g. OpenConsole.exe is blocked from running) the Windows one.
         var hpc: HPCON = INVALID_HANDLE_VALUE;
-        const hr = CreatePseudoConsole(size, input_read, output_write, 0, &hpc);
+        var api = builtin_api;
+        var hr: HRESULT = -1;
+        if (embeddedApi()) |e| {
+            hr = e.create(size, input_read, output_write, 0, &hpc);
+            if (hr >= 0) {
+                api = e;
+            } else {
+                std.log.warn("ConPTY: Microsoft ConPTY failed (0x{x}), using the Windows built-in one", .{@as(u32, @bitCast(hr))});
+                embedded_api = null;
+                hpc = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (hr < 0) hr = builtin_api.create(size, input_read, output_write, 0, &hpc);
         if (hr < 0) {
             return ConPtyError.CreatePseudoConsoleFailed;
         }
@@ -283,6 +452,7 @@ pub const ConPty = struct {
 
         return ConPty{
             .hpc = hpc,
+            .api = api,
             .input_write = input_write,
             .output_read = output_read,
             .process_info = .{},
@@ -447,7 +617,7 @@ pub const ConPty = struct {
             .X = @intCast(cols),
             .Y = @intCast(rows),
         };
-        const hr = ResizePseudoConsole(self.hpc, size);
+        const hr = self.api.resize(self.hpc, size);
         if (hr < 0) {
             return ConPtyError.ResizeFailed;
         }
@@ -574,14 +744,14 @@ pub const ConPty = struct {
         // 3. ClosePseudoConsole on background thread
         const hpc_copy = self.hpc;
         const close_thread = std.Thread.spawn(.{}, struct {
-            fn run(hpc: HPCON) void {
-                ClosePseudoConsole(hpc);
+            fn run(close: CloseFn, hpc: HPCON) void {
+                close(hpc);
             }
-        }.run, .{hpc_copy}) catch blk: {
+        }.run, .{ self.api.close, hpc_copy }) catch blk: {
             // Fallback: close synchronously to avoid infinite hang in the drain loop.
             // This may deadlock under heavy I/O, but that is preferable to a guaranteed
             // infinite hang when no thread is available to break the pipe.
-            ClosePseudoConsole(hpc_copy);
+            self.api.close(hpc_copy);
             self.hpc = INVALID_HANDLE_VALUE;
             break :blk null;
         };

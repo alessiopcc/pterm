@@ -58,6 +58,7 @@ jobs:
           mkdir -p release
           cp zig-out/bin/pterm.exe release/
           cp LICENSE release/
+          cp vendor/conpty/LICENSE.txt release/LICENSE-conpty.txt
           cd release && 7z a ../pterm-${{ steps.version.outputs.VERSION }}-windows-x86_64.zip *
 
       - name: Note on PDB debug symbols
@@ -72,6 +73,7 @@ jobs:
         run: |
           dotnet tool install --global wix --version 4.*
           cp zig-out/bin/pterm.exe packaging/wix/
+          cp vendor/conpty/LICENSE.txt packaging/wix/LICENSE-conpty.txt
           cd packaging/wix
           wix build pterm.wxs -d Version=${{ steps.version.outputs.VERSION }} -d SourceDir=. -out ../../pterm-${{ steps.version.outputs.VERSION }}-windows-x86_64.msi
 
