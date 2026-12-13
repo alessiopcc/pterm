@@ -225,7 +225,12 @@ fn ensureFile(dir: std.Io.Dir, name: []const u8, data: []const u8) !void {
     if (sameContent(dir, name, data)) return;
     var tmp_buf: [64]u8 = undefined;
     const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.{d}.tmp", .{ name, windows.GetCurrentProcessId() });
-    try dir.writeFile(pio.io, .{ .sub_path = tmp, .data = data });
+    // A failed write can leave part of the file; the name has the process id,
+    // so nothing else would ever remove it.
+    dir.writeFile(pio.io, .{ .sub_path = tmp, .data = data }) catch |err| {
+        dir.deleteFile(pio.io, tmp) catch {};
+        return err;
+    };
     dir.rename(tmp, dir, name, pio.io) catch |err| {
         dir.deleteFile(pio.io, tmp) catch {};
         if (sameContent(dir, name, data)) return;
