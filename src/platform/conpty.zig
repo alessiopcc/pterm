@@ -131,7 +131,7 @@ extern "kernel32" fn DeleteProcThreadAttributeList(
 // drops mouse-mode requests (DECSET 1000-1006) made before the program switches
 // its console to VT input, so such programs (pi, for one) never get wheel or
 // click reports. A pseudoconsole must be resized and closed by the
-// implementation that created it, so the choice is made once.
+// implementation that created it, so each ConPty keeps the one it used.
 const CreateFn = *const fn (COORD, HANDLE, HANDLE, DWORD, *HPCON) callconv(.winapi) HRESULT;
 const ResizeFn = *const fn (HPCON, COORD) callconv(.winapi) HRESULT;
 const CloseFn = *const fn (HPCON) callconv(.winapi) void;
@@ -147,27 +147,33 @@ extern "kernel32" fn LoadLibraryW(name: [*:0]const u16) callconv(.winapi) ?HMODU
 extern "kernel32" fn GetProcAddress(module: HMODULE, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 
 /// Only the x86_64 build carries the files.
-const embedded = if (builtin.cpu.arch == .x86_64) @import("conpty_embed") else null;
+const has_embedded = builtin.cpu.arch == .x86_64;
+const embedded = if (has_embedded) @import("conpty_embed") else null;
 
-var pseudo_console_api: ?PseudoConsoleApi = null;
+const builtin_api = PseudoConsoleApi{
+    .create = &CreatePseudoConsole,
+    .resize = &ResizePseudoConsole,
+    .close = &ClosePseudoConsole,
+};
 
-/// Pick the ConPTY implementation on first use. Called from spawn (main
-/// thread) before any resize or close of a pseudoconsole.
-fn pseudoConsoleApi() PseudoConsoleApi {
-    if (pseudo_console_api) |a| return a;
-    const a = if (loadEmbeddedConpty()) |a| blk: {
-        std.log.info("ConPTY: Microsoft ConPTY {s}", .{embedded.version});
-        break :blk a;
-    } else blk: {
-        std.log.info("ConPTY: Windows built-in", .{});
-        break :blk PseudoConsoleApi{
-            .create = &CreatePseudoConsole,
-            .resize = &ResizePseudoConsole,
-            .close = &ClosePseudoConsole,
-        };
-    };
-    pseudo_console_api = a;
-    return a;
+var embedded_api: ?PseudoConsoleApi = null;
+var embedded_tried = false;
+
+/// Microsoft's ConPTY, loaded on first use; null when this build doesn't
+/// carry it, it can't be loaded, or it failed to create a pseudoconsole.
+/// Called only from ConPty.init (main thread).
+fn embeddedApi() ?PseudoConsoleApi {
+    if (comptime !has_embedded) return null;
+    if (!embedded_tried) {
+        embedded_tried = true;
+        embedded_api = loadEmbeddedConpty();
+        if (embedded_api != null) {
+            std.log.info("ConPTY: Microsoft ConPTY {s}", .{embedded.version});
+        } else {
+            std.log.info("ConPTY: Windows built-in", .{});
+        }
+    }
+    return embedded_api;
 }
 
 /// Write the embedded files to %LOCALAPPDATA%\pterm\conpty\<version>\ (when
@@ -345,6 +351,9 @@ pub const ConPtyError = error{
 /// Windows ConPTY pseudo-terminal backend.
 pub const ConPty = struct {
     hpc: HPCON,
+    /// The implementation that created `hpc`, which must also resize and
+    /// close it.
+    api: PseudoConsoleApi,
     /// Write to this handle to send input to the child process.
     input_write: HANDLE,
     /// Read from this handle to receive output from the child process.
@@ -384,8 +393,22 @@ pub const ConPty = struct {
             .Y = @intCast(@max(@as(u16, 1), config.rows)),
         };
 
+        // Microsoft's ConPTY when available, else (or when it can't create
+        // one, e.g. OpenConsole.exe is blocked from running) the Windows one.
         var hpc: HPCON = INVALID_HANDLE_VALUE;
-        const hr = pseudoConsoleApi().create(size, input_read, output_write, 0, &hpc);
+        var api = builtin_api;
+        var hr: HRESULT = -1;
+        if (embeddedApi()) |e| {
+            hr = e.create(size, input_read, output_write, 0, &hpc);
+            if (hr >= 0) {
+                api = e;
+            } else {
+                std.log.warn("ConPTY: Microsoft ConPTY failed (0x{x}), using the Windows built-in one", .{@as(u32, @bitCast(hr))});
+                embedded_api = null;
+                hpc = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (hr < 0) hr = builtin_api.create(size, input_read, output_write, 0, &hpc);
         if (hr < 0) {
             return ConPtyError.CreatePseudoConsoleFailed;
         }
@@ -396,6 +419,7 @@ pub const ConPty = struct {
 
         return ConPty{
             .hpc = hpc,
+            .api = api,
             .input_write = input_write,
             .output_read = output_read,
             .process_info = .{},
@@ -560,7 +584,7 @@ pub const ConPty = struct {
             .X = @intCast(cols),
             .Y = @intCast(rows),
         };
-        const hr = pseudoConsoleApi().resize(self.hpc, size);
+        const hr = self.api.resize(self.hpc, size);
         if (hr < 0) {
             return ConPtyError.ResizeFailed;
         }
@@ -687,14 +711,14 @@ pub const ConPty = struct {
         // 3. ClosePseudoConsole on background thread
         const hpc_copy = self.hpc;
         const close_thread = std.Thread.spawn(.{}, struct {
-            fn run(hpc: HPCON) void {
-                pseudoConsoleApi().close(hpc);
+            fn run(close: CloseFn, hpc: HPCON) void {
+                close(hpc);
             }
-        }.run, .{hpc_copy}) catch blk: {
+        }.run, .{ self.api.close, hpc_copy }) catch blk: {
             // Fallback: close synchronously to avoid infinite hang in the drain loop.
             // This may deadlock under heavy I/O, but that is preferable to a guaranteed
             // infinite hang when no thread is available to break the pipe.
-            pseudoConsoleApi().close(hpc_copy);
+            self.api.close(hpc_copy);
             self.hpc = INVALID_HANDLE_VALUE;
             break :blk null;
         };

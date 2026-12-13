@@ -358,10 +358,10 @@ pub const App = struct {
     /// The dragged split's children at drag start: a layout change that
     /// reuses the split's memory (close promoting a nested split) changes them.
     border_drag_children: [2]?*PaneNode = .{ null, null },
-    /// Per mouse button (left, right, middle): whether its press went to the
-    /// pane's app rather than pterm. The release goes the same way, even when
-    /// the press changed which pane has focus.
-    mouse_press_to_app: [3]bool = .{ false, false, false },
+    /// Per mouse button (left, right, middle): the pane whose app got its
+    /// press, or null when pterm handled it. The release goes the same way,
+    /// even when focus has changed since.
+    mouse_press_pane: [3]?u32 = .{ null, null, null },
 
     // Window drag from the title bar. Windows hands the drag to the OS; other
     // platforms move the window by hand once the cursor passes a threshold.
