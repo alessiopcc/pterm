@@ -170,7 +170,8 @@ const FailingConpty = if (builtin.os.tag == .windows) struct {
 } else void;
 
 test "ConPTY specific: falls back to the built-in ConPTY when Microsoft's fails" {
-    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    // Only the x86_64 build carries Microsoft's ConPTY; others never try it.
+    if (comptime builtin.os.tag != .windows or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
     Pty.testing.setEmbeddedApi(FailingConpty.api);
     defer Pty.testing.resetEmbeddedApi();
 
