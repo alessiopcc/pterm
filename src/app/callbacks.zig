@@ -23,6 +23,7 @@ const watcher_mod = @import("watcher");
 const FileWatcher = watcher_mod.FileWatcher;
 const mouse = @import("mouse");
 const clipboard_files = @import("clipboard_files");
+const actions = @import("actions.zig");
 const layout_mod = @import("layout");
 const tree_ops = layout_mod.tree_ops;
 const render_state = @import("render_state");
@@ -358,14 +359,14 @@ pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) c
     if (count <= 0) return;
     const n: usize = @intCast(count);
 
-    const views = app.allocator.alloc([]const u8, n) catch return;
-    defer app.allocator.free(views);
-    for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
-    const text = clipboard_files.pathsForPaste(app.allocator, views, .native) catch return;
-    defer app.allocator.free(text);
-
+    // GLFW gives the drop point in window coordinates; pane bounds are in
+    // framebuffer pixels, which differ on scaled displays (Retina).
     const pos = app.cursorPos();
-    const pane_id = paneAt(app, @intFromFloat(pos[0]), @intFromFloat(pos[1])) orelse blk: {
+    const fb = app.window.getFramebufferSize();
+    const win = app.window.getSize();
+    const sx: f64 = if (win.width > 0) @as(f64, @floatFromInt(fb.width)) / @as(f64, @floatFromInt(win.width)) else 1;
+    const sy: f64 = if (win.height > 0) @as(f64, @floatFromInt(fb.height)) / @as(f64, @floatFromInt(win.height)) else 1;
+    const pane_id = paneAt(app, @intFromFloat(pos[0] * sx), @intFromFloat(pos[1] * sy)) orelse blk: {
         const tab = app.tab_manager.getActiveTab() orelse return;
         break :blk tab.focused_pane_id;
     };
@@ -373,6 +374,12 @@ pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) c
     if (app.tab_manager.getActiveTab()) |tab| {
         if (!app.tab_manager.agent_mode_active) tab.focused_pane_id = pane_id;
     }
+
+    const views = app.allocator.alloc([]const u8, n) catch return;
+    defer app.allocator.free(views);
+    for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
+    const text = clipboard_files.pathsForPaste(app.allocator, views, actions.pathQuoteStyle(pd)) catch return;
+    defer app.allocator.free(text);
     pd.surface.pasteText(text);
     app.requestFrame();
 }

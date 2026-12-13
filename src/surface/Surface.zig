@@ -104,6 +104,10 @@ pub const Surface = struct {
     // Scroll offset for selection coordinate mapping (synced from PaneData)
     scroll_offset: u32,
 
+    /// How pasted file paths are quoted: set by the app for the program in
+    /// the pane before each paste.
+    path_quote_style: clipboard_files.QuoteStyle = .native,
+
     // Keybinding map for action dispatch
     keybinding_map: keybindings.KeybindingMap,
     last_mods: keybindings.Modifiers,
@@ -721,7 +725,7 @@ pub const Surface = struct {
     /// saved to.
     pub fn pasteFromClipboard(self: *Surface) void {
         if (glfw.getClipboardString(self.window.handle)) |text| return self.pasteText(text);
-        const paths = clipboard_files.clipboardAsPathText(self.allocator) orelse return;
+        const paths = clipboard_files.clipboardAsPathText(self.allocator, self.path_quote_style) orelse return;
         defer self.allocator.free(paths);
         self.pasteText(paths);
     }

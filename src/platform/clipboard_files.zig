@@ -7,18 +7,41 @@ const pio = @import("pio");
 
 const log = std.log.scoped(.clipboard_files);
 
-/// How paths are quoted when pasted.
+/// How paths are quoted when pasted: for the program that will read them.
 pub const QuoteStyle = enum {
-    /// cmd, PowerShell and most Windows programs: "C:\a b\c.png".
+    /// cmd and Windows programs (agents included; Windows Terminal does the
+    /// same): "C:\a b\c.png". cmd still expands %VAR% inside the quotes;
+    /// it has no way to stop that in an interactive line.
     windows,
+    /// PowerShell: 'C:\a b\c.png'. Single quotes keep $(...), $var and `
+    /// literal; a quote inside is doubled.
+    powershell,
+    /// nushell: 'C:\a b\c.png' (raw; nu's double quotes treat \ as an
+    /// escape).
+    nu,
     /// POSIX shells: '/a b/c.png', with ' written as '\''.
     posix,
 
     pub const native: QuoteStyle = if (builtin.os.tag == .windows) .windows else .posix;
 };
 
-/// The paths joined by spaces, each quoted when it has characters a shell
-/// would split on or interpret. Caller owns the result.
+/// The quoting for a pane running `shell` (its executable name, any case,
+/// with or without ".exe"), or an agent when `agent_running`.
+pub fn styleFor(windows: bool, shell: []const u8, agent_running: bool) QuoteStyle {
+    const fallback: QuoteStyle = if (windows) .windows else .posix;
+    if (agent_running) return fallback;
+    const name = if (std.ascii.endsWithIgnoreCase(shell, ".exe")) shell[0 .. shell.len - 4] else shell;
+    const eq = std.ascii.eqlIgnoreCase;
+    if (eq(name, "pwsh") or eq(name, "powershell")) return .powershell;
+    if (eq(name, "nu")) return .nu;
+    for ([_][]const u8{ "bash", "zsh", "fish", "sh", "dash", "ksh" }) |posix_shell| {
+        if (eq(name, posix_shell)) return .posix;
+    }
+    return fallback;
+}
+
+/// The paths joined by spaces, each quoted when it has characters the
+/// reading program would split on or interpret. Caller owns the result.
 pub fn joinPaths(gpa: std.mem.Allocator, paths: []const []const u8, style: QuoteStyle) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -37,6 +60,14 @@ pub fn pathsForPaste(gpa: std.mem.Allocator, paths: []const []const u8, style: Q
     return std.mem.concat(gpa, u8, &.{ joined, " " });
 }
 
+/// PowerShell takes these as single quotes too (U+2018 to U+201B).
+fn isPowerShellQuote(path: []const u8, i: usize) usize {
+    if (path[i] == '\'') return 1;
+    if (i + 2 < path.len and path[i] == 0xe2 and path[i + 1] == 0x80 and
+        path[i + 2] >= 0x98 and path[i + 2] <= 0x9b) return 3;
+    return 0;
+}
+
 fn appendQuoted(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u8, style: QuoteStyle) !void {
     if (path.len > 0 and isPlain(path, style)) return out.appendSlice(gpa, path);
     switch (style) {
@@ -45,6 +76,44 @@ fn appendQuoted(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u
             try out.append(gpa, '"');
             try out.appendSlice(gpa, path);
             try out.append(gpa, '"');
+        },
+        .powershell => {
+            try out.append(gpa, '\'');
+            var i: usize = 0;
+            while (i < path.len) {
+                const q = isPowerShellQuote(path, i);
+                if (q > 0) {
+                    try out.appendSlice(gpa, path[i..][0..q]);
+                    try out.appendSlice(gpa, path[i..][0..q]);
+                    i += q;
+                } else {
+                    try out.append(gpa, path[i]);
+                    i += 1;
+                }
+            }
+            try out.append(gpa, '\'');
+        },
+        // Raw strings can't hold their own delimiter: pick one the path
+        // doesn't contain, else an escaped double-quoted string.
+        .nu => {
+            const delim: ?u8 = if (std.mem.indexOfScalar(u8, path, '\'') == null)
+                '\''
+            else if (std.mem.indexOfScalar(u8, path, '`') == null)
+                '`'
+            else
+                null;
+            if (delim) |d| {
+                try out.append(gpa, d);
+                try out.appendSlice(gpa, path);
+                try out.append(gpa, d);
+            } else {
+                try out.append(gpa, '"');
+                for (path) |c| {
+                    if (c == '\\' or c == '"') try out.append(gpa, '\\');
+                    try out.append(gpa, c);
+                }
+                try out.append(gpa, '"');
+            }
         },
         .posix => {
             try out.append(gpa, '\'');
@@ -56,11 +125,16 @@ fn appendQuoted(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u
     }
 }
 
+/// Whether `path` is safe unquoted. cmd splits on , ; = and PowerShell
+/// treats , as an array and curly quotes as quotes, so Windows styles allow
+/// fewer characters (and PowerShell no non-ASCII).
 fn isPlain(path: []const u8, style: QuoteStyle) bool {
     for (path) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or c >= 0x80 or switch (c) {
-            '_', '-', '.', '/', ':', '@', '+', ',', '=' => true,
-            '\\' => style == .windows,
+        const ok = std.ascii.isAlphanumeric(c) or switch (c) {
+            '_', '-', '.', '/', ':' => true,
+            '\\' => style != .posix,
+            '@', '+', ',', '=' => style == .posix,
+            0x80...0xff => style != .powershell,
             else => false,
         };
         if (!ok) return false;
@@ -196,9 +270,10 @@ pub fn dibToRgba(gpa: std.mem.Allocator, dib: []const u8) !Image {
             }
         }
     }
-    // Many programs leave the alpha byte of 32-bit bitmaps zero: treat an
-    // image with no alpha at all as opaque rather than invisible.
-    if (bpp == 32 and !any_alpha) {
+    // Many programs leave the alpha byte of 32-bit BI_RGB bitmaps zero: treat
+    // such an image with no alpha at all as opaque rather than invisible. An
+    // explicit alpha mask (BI_BITFIELDS) is kept, even if fully transparent.
+    if (bpp == 32 and compression == bi_rgb and !any_alpha) {
         var i: usize = 3;
         while (i < rgba.len) : (i += 4) rgba[i] = 255;
     }
@@ -214,9 +289,9 @@ fn channel(px: u32, mask: u32) u8 {
 /// text: the files' paths, or the path of a PNG the image was saved to.
 /// Null when it holds neither, or on platforms without support (only
 /// Windows reads files and images from the clipboard). Caller owns it.
-pub fn clipboardAsPathText(gpa: std.mem.Allocator) ?[]u8 {
+pub fn clipboardAsPathText(gpa: std.mem.Allocator, style: QuoteStyle) ?[]u8 {
     if (comptime builtin.os.tag != .windows) return null;
-    return win.clipboardAsPathText(gpa) catch |err| {
+    return win.clipboardAsPathText(gpa, style) catch |err| {
         log.warn("cannot paste the clipboard's files or image: {}", .{err});
         return null;
     };
@@ -240,7 +315,7 @@ const win = if (builtin.os.tag == .windows) struct {
     const CF_DIB: UINT = 8;
     const CF_HDROP: UINT = 15;
 
-    fn clipboardAsPathText(gpa: std.mem.Allocator) !?[]u8 {
+    fn clipboardAsPathText(gpa: std.mem.Allocator, style: QuoteStyle) !?[]u8 {
         // Another program may hold the clipboard for a moment.
         var tries: u8 = 0;
         while (OpenClipboard(null) == 0) : (tries += 1) {
@@ -250,7 +325,7 @@ const win = if (builtin.os.tag == .windows) struct {
         defer _ = CloseClipboard();
 
         if (IsClipboardFormatAvailable(CF_HDROP) != 0) {
-            if (GetClipboardData(CF_HDROP)) |h| return try droppedFiles(gpa, h);
+            if (GetClipboardData(CF_HDROP)) |h| return try droppedFiles(gpa, h, style);
         }
 
         // Browsers and the Snipping Tool also put the image as PNG bytes.
@@ -259,7 +334,7 @@ const win = if (builtin.os.tag == .windows) struct {
             if (GetClipboardData(png_format)) |h| {
                 const bytes = lockGlobal(h) orelse return error.ClipboardLockFailed;
                 defer _ = GlobalUnlock(h);
-                return try saveImage(gpa, bytes);
+                return try saveImage(gpa, bytes, style);
             }
         }
         if (IsClipboardFormatAvailable(CF_DIB) != 0) {
@@ -270,7 +345,7 @@ const win = if (builtin.os.tag == .windows) struct {
                 defer gpa.free(img.rgba);
                 const png = try encodePng(gpa, img.width, img.height, img.rgba);
                 defer gpa.free(png);
-                return try saveImage(gpa, png);
+                return try saveImage(gpa, png, style);
             }
         }
         return null;
@@ -281,7 +356,7 @@ const win = if (builtin.os.tag == .windows) struct {
         return @as([*]const u8, @ptrCast(p))[0..GlobalSize(h)];
     }
 
-    fn droppedFiles(gpa: std.mem.Allocator, h: HANDLE) !?[]u8 {
+    fn droppedFiles(gpa: std.mem.Allocator, h: HANDLE, style: QuoteStyle) !?[]u8 {
         const count = DragQueryFileW(h, 0xFFFFFFFF, null, 0);
         if (count == 0) return null;
         var paths: std.ArrayList([]u8) = .empty;
@@ -299,12 +374,12 @@ const win = if (builtin.os.tag == .windows) struct {
         const views = try gpa.alloc([]const u8, paths.items.len);
         defer gpa.free(views);
         for (paths.items, views) |p, *v| v.* = p;
-        return try pathsForPaste(gpa, views, .windows);
+        return try pathsForPaste(gpa, views, style);
     }
 
     /// Save PNG bytes as %TEMP%\pterm\clipboard-<ms>.png and return the
     /// path, quoted for pasting.
-    fn saveImage(gpa: std.mem.Allocator, png: []const u8) !?[]u8 {
+    fn saveImage(gpa: std.mem.Allocator, png: []const u8, style: QuoteStyle) !?[]u8 {
         if (png.len < 8 or !std.mem.eql(u8, png[0..8], "\x89PNG\r\n\x1a\n")) return error.NotPng;
         const temp = try pio.getEnvVarOwned(gpa, "TEMP");
         defer gpa.free(temp);
@@ -321,7 +396,7 @@ const win = if (builtin.os.tag == .windows) struct {
         try dir.writeFile(pio.io, .{ .sub_path = name, .data = png });
         const full = try std.fmt.allocPrint(gpa, "{s}\\{s}", .{ dir_path, name });
         defer gpa.free(full);
-        return try pathsForPaste(gpa, &.{full}, .windows);
+        return try pathsForPaste(gpa, &.{full}, style);
     }
 } else struct {};
 
@@ -341,6 +416,58 @@ test "joinPaths quotes only paths that need it" {
     const p = try joinPaths(gpa, &.{ "/tmp/a.png", "/tmp/it's here.png", "/tmp/back\\slash" }, .posix);
     defer gpa.free(p);
     try std.testing.expectEqualStrings("/tmp/a.png '/tmp/it'\\''s here.png' '/tmp/back\\slash'", p);
+}
+
+test "PowerShell quoting keeps $ and backticks literal and doubles quotes" {
+    const gpa = std.testing.allocator;
+    const t = try joinPaths(gpa, &.{ "C:\\img\\$(whoami).png", "C:\\it's `x`.png", "C:\\a,b.png", "C:\\x\u{2019}y.png" }, .powershell);
+    defer gpa.free(t);
+    try std.testing.expectEqualStrings("'C:\\img\\$(whoami).png' 'C:\\it''s `x`.png' 'C:\\a,b.png' 'C:\\x\u{2019}\u{2019}y.png'", t);
+}
+
+test "nu quoting uses raw strings, falling back to an escaped one" {
+    const gpa = std.testing.allocator;
+    const t = try joinPaths(gpa, &.{ "C:\\a b\\c.png", "C:\\it's.png", "C:\\it's `x`.png" }, .nu);
+    defer gpa.free(t);
+    try std.testing.expectEqualStrings("'C:\\a b\\c.png' `C:\\it's.png` \"C:\\\\it's `x`.png\"", t);
+}
+
+test "Windows double quotes don't leave separators bare" {
+    const gpa = std.testing.allocator;
+    const t = try joinPaths(gpa, &.{ "C:\\a,b.png", "C:\\a=b.png", "C:\\plain\\c.png" }, .windows);
+    defer gpa.free(t);
+    try std.testing.expectEqualStrings("\"C:\\a,b.png\" \"C:\\a=b.png\" C:\\plain\\c.png", t);
+}
+
+test "styleFor picks the pane's shell, or the agent default" {
+    try std.testing.expectEqual(QuoteStyle.powershell, styleFor(true, "powershell", false));
+    try std.testing.expectEqual(QuoteStyle.powershell, styleFor(true, "PWSH.EXE", false));
+    try std.testing.expectEqual(QuoteStyle.nu, styleFor(true, "nu", false));
+    try std.testing.expectEqual(QuoteStyle.posix, styleFor(true, "bash", false));
+    try std.testing.expectEqual(QuoteStyle.windows, styleFor(true, "cmd", false));
+    try std.testing.expectEqual(QuoteStyle.windows, styleFor(true, "powershell", true));
+    try std.testing.expectEqual(QuoteStyle.posix, styleFor(false, "zsh", true));
+    try std.testing.expectEqual(QuoteStyle.nu, styleFor(false, "nu", false));
+}
+
+test "dibToRgba keeps an explicit alpha mask, even fully transparent" {
+    const gpa = std.testing.allocator;
+    // BITMAPV4HEADER (108 bytes), BI_BITFIELDS with an alpha mask, 1x1.
+    var dib: [108 + 4]u8 = @splat(0);
+    std.mem.writeInt(u32, dib[0..4], 108, .little);
+    std.mem.writeInt(i32, dib[4..8], 1, .little);
+    std.mem.writeInt(i32, dib[8..12], 1, .little);
+    std.mem.writeInt(u16, dib[12..14], 1, .little);
+    std.mem.writeInt(u16, dib[14..16], 32, .little);
+    std.mem.writeInt(u32, dib[16..20], 3, .little); // BI_BITFIELDS
+    std.mem.writeInt(u32, dib[40..44], 0x00ff0000, .little);
+    std.mem.writeInt(u32, dib[44..48], 0x0000ff00, .little);
+    std.mem.writeInt(u32, dib[48..52], 0x000000ff, .little);
+    std.mem.writeInt(u32, dib[52..56], 0xff000000, .little);
+    @memcpy(dib[108..112], &[_]u8{ 10, 20, 30, 0 }); // BGRA, alpha 0
+    const img = try dibToRgba(gpa, &dib);
+    defer gpa.free(img.rgba);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 30, 20, 10, 0 }, img.rgba);
 }
 
 test "dibToRgba reads a bottom-up 24-bit bitmap" {
