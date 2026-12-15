@@ -172,7 +172,8 @@ fn isModifierKey(key: glfw.Key) bool {
 }
 
 /// Leave scrollback and show the live screen.
-fn snapToBottom(self: *App, pd: *PaneData) void {
+/// Show the live screen: input is about to go to the program.
+pub fn snapToBottom(self: *App, pd: *PaneData) void {
     if (pd.scroll_offset == 0) return;
     pd.scroll_offset = 0;
     pd.surface.scroll_offset = 0;
@@ -402,6 +403,7 @@ pub fn handleMouseButton(self: *App, button: glfw.MouseButton, action: glfw.Acti
             if (pd.surface.selection.range != null) {
                 pd.surface.copySelection(pd.scroll_offset);
             } else {
+                snapToBottom(self, pd);
                 pd.surface.pasteFromClipboard();
             }
         }
@@ -412,6 +414,7 @@ pub fn handleMouseButton(self: *App, button: glfw.MouseButton, action: glfw.Acti
     if (button == .middle and action == .press) {
         focusPaneUnderCursor(self, fb_x, fb_y);
         if (self.getFocusedPaneData()) |pd| {
+            snapToBottom(self, pd);
             pd.surface.pasteFromClipboard();
         }
         self.requestFrame();

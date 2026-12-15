@@ -21,6 +21,9 @@ pub const QuoteStyle = enum {
     nu,
     /// POSIX shells: '/a b/c.png', with ' written as '\''.
     posix,
+    /// fish: '/a b/c.png'. Its single quotes treat \\ and \' as escapes, so
+    /// both are escaped inside them.
+    fish,
 
     pub const native: QuoteStyle = if (builtin.os.tag == .windows) .windows else .posix;
 };
@@ -34,7 +37,8 @@ pub fn styleFor(windows: bool, shell: []const u8, agent_running: bool) QuoteStyl
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(name, "pwsh") or eq(name, "powershell")) return .powershell;
     if (eq(name, "nu")) return .nu;
-    for ([_][]const u8{ "bash", "zsh", "fish", "sh", "dash", "ksh" }) |posix_shell| {
+    if (eq(name, "fish")) return .fish;
+    for ([_][]const u8{ "bash", "zsh", "sh", "dash", "ksh" }) |posix_shell| {
         if (eq(name, posix_shell)) return .posix;
     }
     return fallback;
@@ -122,6 +126,14 @@ fn appendQuoted(gpa: std.mem.Allocator, out: *std.ArrayList(u8), path: []const u
             }
             try out.append(gpa, '\'');
         },
+        .fish => {
+            try out.append(gpa, '\'');
+            for (path) |c| {
+                if (c == '\'' or c == '\\') try out.append(gpa, '\\');
+                try out.append(gpa, c);
+            }
+            try out.append(gpa, '\'');
+        },
     }
 }
 
@@ -132,8 +144,8 @@ fn isPlain(path: []const u8, style: QuoteStyle) bool {
     for (path) |c| {
         const ok = std.ascii.isAlphanumeric(c) or switch (c) {
             '_', '-', '.', '/', ':' => true,
-            '\\' => style != .posix,
-            '@', '+', ',', '=' => style == .posix,
+            '\\' => style != .posix and style != .fish,
+            '@', '+', ',', '=' => style == .posix or style == .fish,
             0x80...0xff => style != .powershell,
             else => false,
         };
@@ -451,6 +463,13 @@ test "nu quoting uses raw strings, falling back to an escaped one" {
     try std.testing.expectEqualStrings("'C:\\a b\\c.png' `C:\\it's.png` \"C:\\\\it's `x`.png\"", t);
 }
 
+test "fish quoting escapes backslashes and quotes inside single quotes" {
+    const gpa = std.testing.allocator;
+    const t = try joinPaths(gpa, &.{ "/a b/c.png", "/it's/x\\y.png", "/plain/c.png" }, .fish);
+    defer gpa.free(t);
+    try std.testing.expectEqualStrings("'/a b/c.png' '/it\\'s/x\\\\y.png' /plain/c.png", t);
+}
+
 test "Windows double quotes don't leave separators bare" {
     const gpa = std.testing.allocator;
     const t = try joinPaths(gpa, &.{ "C:\\a,b.png", "C:\\a=b.png", "C:\\plain\\c.png" }, .windows);
@@ -467,6 +486,7 @@ test "styleFor picks the pane's shell, or the agent default" {
     try std.testing.expectEqual(QuoteStyle.windows, styleFor(true, "powershell", true));
     try std.testing.expectEqual(QuoteStyle.posix, styleFor(false, "zsh", true));
     try std.testing.expectEqual(QuoteStyle.nu, styleFor(false, "nu", false));
+    try std.testing.expectEqual(QuoteStyle.fish, styleFor(false, "fish", false));
 }
 
 test "dibToRgba keeps an explicit alpha mask, even fully transparent" {
@@ -602,9 +622,11 @@ test "saving images in the same millisecond keeps each file" {
     const png = try encodePng(gpa, 1, 1, &rgba);
     defer gpa.free(png);
     var names: [3][]u8 = undefined;
+    // Pasted paths may be quoted (CI's TEMP has a ~ in it) and end with a
+    // space: strip both to get the file name back.
     for (&names) |*n| n.* = (try win.saveImage(gpa, png, .windows)).?;
     defer for (names) |n| {
-        const path = std.mem.trimEnd(u8, n, " ");
+        const path = std.mem.trim(u8, n, "\" ");
         std.Io.Dir.cwd().deleteFile(pio.io, path) catch {};
         gpa.free(n);
     };
@@ -612,7 +634,7 @@ test "saving images in the same millisecond keeps each file" {
     try std.testing.expect(!std.mem.eql(u8, names[1], names[2]));
     try std.testing.expect(!std.mem.eql(u8, names[0], names[2]));
     for (names) |n| {
-        const path = std.mem.trimEnd(u8, n, " ");
+        const path = std.mem.trim(u8, n, "\" ");
         const data = try std.Io.Dir.cwd().readFileAlloc(pio.io, path, gpa, .limited(1 << 16));
         defer gpa.free(data);
         try std.testing.expectEqualSlices(u8, png, data);

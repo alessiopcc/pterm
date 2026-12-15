@@ -380,6 +380,7 @@ pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) c
     for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
     const text = clipboard_files.pathsForPaste(app.allocator, views, actions.pathQuoteStyle(app, pd)) catch return;
     defer app.allocator.free(text);
+    @import("input.zig").snapToBottom(app, pd);
     pd.surface.pasteText(text);
     app.requestFrame();
 }
