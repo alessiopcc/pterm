@@ -60,10 +60,7 @@ pub fn dispatchAction(self: *App, action: keybindings.Action) void {
     }
     switch (action) {
         .copy => if (getFocusedPaneData(self)) |pd| pd.surface.copySelection(pd.scroll_offset),
-        .paste => if (getFocusedPaneData(self)) |pd| {
-            pd.surface.path_quote_style = pathQuoteStyle(pd);
-            pd.surface.pasteFromClipboard();
-        },
+        .paste => if (getFocusedPaneData(self)) |pd| pd.surface.pasteFromClipboard(),
         .increase_font_size => changeFontSize(self, 1.0),
         .decrease_font_size => changeFontSize(self, -1.0),
         .reset_font_size => resetFontSize(self),
@@ -1417,8 +1414,11 @@ fn scrollPage(self: *App, pd: *PaneData, dir: enum { up, down }) void {
 
 /// Get PaneData for the currently focused pane.
 /// How file paths pasted into `pd` are quoted: for its shell, or as Windows
-/// Terminal does when an agent runs in it.
-pub fn pathQuoteStyle(pd: *PaneData) clipboard_files.QuoteStyle {
+/// Terminal does when an agent runs in it. Takes `pane_mutex` (the render
+/// thread updates the process name under it): don't call with it held.
+pub fn pathQuoteStyle(self: *App, pd: *PaneData) clipboard_files.QuoteStyle {
+    self.pane_mutex.lock();
+    defer self.pane_mutex.unlock();
     return clipboard_files.styleFor(
         builtin.os.tag == .windows,
         pd.process_name[0..pd.process_name_len],

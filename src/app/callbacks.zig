@@ -378,7 +378,7 @@ pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) c
     const views = app.allocator.alloc([]const u8, n) catch return;
     defer app.allocator.free(views);
     for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
-    const text = clipboard_files.pathsForPaste(app.allocator, views, actions.pathQuoteStyle(pd)) catch return;
+    const text = clipboard_files.pathsForPaste(app.allocator, views, actions.pathQuoteStyle(app, pd)) catch return;
     defer app.allocator.free(text);
     pd.surface.pasteText(text);
     app.requestFrame();
@@ -487,7 +487,16 @@ pub fn agentPromptStartCallback(ctx: ?*anyopaque) void {
 /// Point a pane's terminal observer at the app callbacks. Called when the
 /// pane is created and when its shell is respawned. With `protocol` off the
 /// pane ignores status reports and does not answer the status query.
+/// Surface hook: the quoting for file paths pasted into the pane `ctx`.
+fn pathQuoteStyleCallback(ctx: *anyopaque) clipboard_files.QuoteStyle {
+    const pd: *PaneData = @ptrCast(@alignCast(ctx));
+    const app = g_screen_change_app orelse return .native;
+    return actions.pathQuoteStyle(app, pd);
+}
+
 pub fn wireObserver(pd: *PaneData, protocol: bool) void {
+    pd.surface.path_quote_style_fn = pathQuoteStyleCallback;
+    pd.surface.path_quote_style_ctx = @ptrCast(pd);
     const obs = &pd.termio.terminal.observer;
     // Bell: real BELs only (the VT parser excludes OSC terminators).
     obs.onBell = bellCallback;

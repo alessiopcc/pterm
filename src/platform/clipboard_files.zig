@@ -229,17 +229,19 @@ pub fn dibToRgba(gpa: std.mem.Allocator, dib: []const u8) !Image {
         (bpp == 32 and (compression == bi_rgb or compression == bi_bitfields))))
         return error.UnsupportedBitmap;
 
-    // Channel masks: from the header (V4/V5), or the 12 bytes after a plain
-    // 40-byte header; BI_RGB means BGRA bytes.
+    // Channel masks: inside the header from 52 bytes on (V2: RGB, V3 and up
+    // also alpha, at offset 40), or the 12 bytes after a plain 40-byte
+    // header; BI_RGB means BGRA bytes.
     var masks = [4]u32{ 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000 };
     var masks_end: usize = header_len;
     if (compression == bi_bitfields) {
-        const at: usize = if (header_len >= 56) 40 else header_len;
+        const embedded = header_len >= 52;
+        const at: usize = if (embedded) 40 else header_len;
         const n: usize = if (header_len >= 56) 4 else 3;
         if (at + n * 4 > dib.len) return error.BadBitmap;
         for (0..n) |i| masks[i] = std.mem.readInt(u32, dib[at + i * 4 ..][0..4], .little);
         if (n == 3) masks[3] = 0;
-        if (header_len < 56) masks_end = header_len + 12;
+        if (!embedded) masks_end = header_len + 12;
     }
     for (masks) |m| {
         if (m != 0 and @popCount(m) != 8) return error.UnsupportedBitmap;
@@ -391,9 +393,26 @@ const win = if (builtin.os.tag == .windows) struct {
         defer dir.close(pio.io);
         var name_buf: [64]u8 = undefined;
         // Wall-clock milliseconds, so names don't repeat after a restart.
+        // Created exclusively: a path already pasted (by this or another
+        // window) never changes under it; a taken name gets a suffix.
         const now_ms = @divFloor(std.Io.Clock.real.now(pio.io).toNanoseconds(), std.time.ns_per_ms);
-        const name = try std.fmt.bufPrint(&name_buf, "clipboard-{d}.png", .{now_ms});
-        try dir.writeFile(pio.io, .{ .sub_path = name, .data = png });
+        var name: []const u8 = undefined;
+        var attempt: u32 = 0;
+        const file = while (true) : (attempt += 1) {
+            name = if (attempt == 0)
+                try std.fmt.bufPrint(&name_buf, "clipboard-{d}.png", .{now_ms})
+            else
+                try std.fmt.bufPrint(&name_buf, "clipboard-{d}-{d}.png", .{ now_ms, attempt });
+            break dir.createFile(pio.io, name, .{ .exclusive = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => if (attempt < 100) continue else return err,
+                else => return err,
+            };
+        };
+        {
+            defer file.close(pio.io);
+            errdefer dir.deleteFile(pio.io, name) catch {};
+            try file.writeStreamingAll(pio.io, png);
+        }
         const full = try std.fmt.allocPrint(gpa, "{s}\\{s}", .{ dir_path, name });
         defer gpa.free(full);
         return try pathsForPaste(gpa, &.{full}, style);
@@ -468,6 +487,25 @@ test "dibToRgba keeps an explicit alpha mask, even fully transparent" {
     const img = try dibToRgba(gpa, &dib);
     defer gpa.free(img.rgba);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 30, 20, 10, 0 }, img.rgba);
+}
+
+test "dibToRgba reads RGB masks inside a 52-byte header" {
+    const gpa = std.testing.allocator;
+    // BITMAPV2INFOHEADER: masks at 40..52, pixels right after the header.
+    var dib: [52 + 4]u8 = @splat(0);
+    std.mem.writeInt(u32, dib[0..4], 52, .little);
+    std.mem.writeInt(i32, dib[4..8], 1, .little);
+    std.mem.writeInt(i32, dib[8..12], 1, .little);
+    std.mem.writeInt(u16, dib[12..14], 1, .little);
+    std.mem.writeInt(u16, dib[14..16], 32, .little);
+    std.mem.writeInt(u32, dib[16..20], 3, .little); // BI_BITFIELDS
+    std.mem.writeInt(u32, dib[40..44], 0x00ff0000, .little);
+    std.mem.writeInt(u32, dib[44..48], 0x0000ff00, .little);
+    std.mem.writeInt(u32, dib[48..52], 0x000000ff, .little);
+    @memcpy(dib[52..56], &[_]u8{ 10, 20, 30, 0 }); // BGRx
+    const img = try dibToRgba(gpa, &dib);
+    defer gpa.free(img.rgba);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 30, 20, 10, 255 }, img.rgba);
 }
 
 test "dibToRgba reads a bottom-up 24-bit bitmap" {
@@ -555,4 +593,28 @@ test "encodePng writes a PNG whose pixels decompress back" {
     const top: [12]u8 = rgba[0..12].*;
     const bottom: [12]u8 = rgba[12..24].*;
     try std.testing.expectEqualSlices(u8, &([_]u8{0} ++ top ++ [_]u8{0} ++ bottom), raw);
+}
+
+test "saving images in the same millisecond keeps each file" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const rgba = [_]u8{ 1, 2, 3, 255 };
+    const png = try encodePng(gpa, 1, 1, &rgba);
+    defer gpa.free(png);
+    var names: [3][]u8 = undefined;
+    for (&names) |*n| n.* = (try win.saveImage(gpa, png, .windows)).?;
+    defer for (names) |n| {
+        const path = std.mem.trimEnd(u8, n, " ");
+        std.Io.Dir.cwd().deleteFile(pio.io, path) catch {};
+        gpa.free(n);
+    };
+    try std.testing.expect(!std.mem.eql(u8, names[0], names[1]));
+    try std.testing.expect(!std.mem.eql(u8, names[1], names[2]));
+    try std.testing.expect(!std.mem.eql(u8, names[0], names[2]));
+    for (names) |n| {
+        const path = std.mem.trimEnd(u8, n, " ");
+        const data = try std.Io.Dir.cwd().readFileAlloc(pio.io, path, gpa, .limited(1 << 16));
+        defer gpa.free(data);
+        try std.testing.expectEqualSlices(u8, png, data);
+    }
 }
