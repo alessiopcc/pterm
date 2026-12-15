@@ -1,6 +1,7 @@
 /// Action dispatch, pane operations, tab management, overlays.
 const std = @import("std");
 const pio = @import("pio");
+const builtin = @import("builtin");
 const app_mod = @import("App.zig");
 const agents = @import("agents.zig");
 const App = app_mod.App;
@@ -19,6 +20,7 @@ const Surface = @import("surface").Surface;
 const search_mod = @import("search");
 const status_bar_mod = @import("status_bar_renderer");
 const render_state = @import("render_state");
+const clipboard_files = @import("clipboard_files");
 
 const TermIO = termio_mod.TermIO;
 const TermIOConfig = termio_mod.TermIOConfig;
@@ -1411,6 +1413,19 @@ fn scrollPage(self: *App, pd: *PaneData, dir: enum { up, down }) void {
 }
 
 /// Get PaneData for the currently focused pane.
+/// How file paths pasted into `pd` are quoted: for its shell, or as Windows
+/// Terminal does when an agent runs in it. Takes `pane_mutex` (the render
+/// thread updates the process name under it): don't call with it held.
+pub fn pathQuoteStyle(self: *App, pd: *PaneData) clipboard_files.QuoteStyle {
+    self.pane_mutex.lock();
+    defer self.pane_mutex.unlock();
+    return clipboard_files.styleFor(
+        builtin.os.tag == .windows,
+        pd.process_name[0..pd.process_name_len],
+        pd.agent_present.load(.acquire),
+    );
+}
+
 pub fn getFocusedPaneData(self: *App) ?*PaneData {
     const tab = self.tab_manager.getActiveTab() orelse return null;
     return self.pane_data.get(tab.focused_pane_id);

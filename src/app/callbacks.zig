@@ -22,6 +22,8 @@ const theme_mod = @import("theme");
 const watcher_mod = @import("watcher");
 const FileWatcher = watcher_mod.FileWatcher;
 const mouse = @import("mouse");
+const clipboard_files = @import("clipboard_files");
+const actions = @import("actions.zig");
 const layout_mod = @import("layout");
 const tree_ops = layout_mod.tree_ops;
 const render_state = @import("render_state");
@@ -350,6 +352,55 @@ pub fn mouseButtonCallback(handle: *glfw.Window, button: glfw.MouseButton, actio
     app.handleMouseButton(button, action, mods);
 }
 
+/// Files dropped on the window: paste their paths (quoted where needed) into
+/// the pane under the cursor, and focus it, as if typed.
+pub fn dropCallback(handle: *glfw.Window, count: i32, paths: [*][*:0]const u8) callconv(.c) void {
+    const app = Window.getUserPointer(App, handle) orelse return;
+    if (count <= 0) return;
+    const n: usize = @intCast(count);
+
+    // GLFW gives the drop point in window coordinates; pane bounds are in
+    // framebuffer pixels, which differ on scaled displays (Retina).
+    const pos = app.cursorPos();
+    const fb = app.window.getFramebufferSize();
+    const win = app.window.getSize();
+    const sx: f64 = if (win.width > 0) @as(f64, @floatFromInt(fb.width)) / @as(f64, @floatFromInt(win.width)) else 1;
+    const sy: f64 = if (win.height > 0) @as(f64, @floatFromInt(fb.height)) / @as(f64, @floatFromInt(win.height)) else 1;
+    const pane_id = paneAt(app, @intFromFloat(pos[0] * sx), @intFromFloat(pos[1] * sy)) orelse blk: {
+        const tab = app.tab_manager.getActiveTab() orelse return;
+        break :blk tab.focused_pane_id;
+    };
+    const pd = app.pane_data.get(pane_id) orelse return;
+    if (app.tab_manager.getActiveTab()) |tab| {
+        if (!app.tab_manager.agent_mode_active) tab.focused_pane_id = pane_id;
+    }
+
+    const views = app.allocator.alloc([]const u8, n) catch return;
+    defer app.allocator.free(views);
+    for (views, 0..) |*v, i| v.* = std.mem.span(paths[i]);
+    const text = clipboard_files.pathsForPaste(app.allocator, views, actions.pathQuoteStyle(app, pd)) catch return;
+    defer app.allocator.free(text);
+    @import("input.zig").snapToBottom(app, pd);
+    pd.surface.pasteText(text);
+    app.requestFrame();
+}
+
+/// The visible pane at a window position, if any.
+fn paneAt(app: *App, fb_x: i32, fb_y: i32) ?u32 {
+    if (app.tab_manager.agent_mode_active) {
+        const src = app.tab_manager.agent_source orelse return null;
+        return src.pane_id;
+    }
+    const tab = app.tab_manager.getActiveTab() orelse return null;
+    const leaves = tree_ops.collectLeaves(tab.root, app.allocator) catch return null;
+    defer app.allocator.free(leaves);
+    for (leaves) |pid| {
+        const bounds = app.getEffectivePaneBounds(pid) orelse continue;
+        if (bounds.contains(fb_x, fb_y)) return pid;
+    }
+    return null;
+}
+
 pub fn cursorPosCallback(handle: *glfw.Window, xpos: f64, ypos: f64) callconv(.c) void {
     const app = Window.getUserPointer(App, handle) orelse return;
     app.last_cursor_pos = .{ xpos, ypos };
@@ -437,7 +488,16 @@ pub fn agentPromptStartCallback(ctx: ?*anyopaque) void {
 /// Point a pane's terminal observer at the app callbacks. Called when the
 /// pane is created and when its shell is respawned. With `protocol` off the
 /// pane ignores status reports and does not answer the status query.
+/// Surface hook: the quoting for file paths pasted into the pane `ctx`.
+fn pathQuoteStyleCallback(ctx: *anyopaque) clipboard_files.QuoteStyle {
+    const pd: *PaneData = @ptrCast(@alignCast(ctx));
+    const app = g_screen_change_app orelse return .native;
+    return actions.pathQuoteStyle(app, pd);
+}
+
 pub fn wireObserver(pd: *PaneData, protocol: bool) void {
+    pd.surface.path_quote_style_fn = pathQuoteStyleCallback;
+    pd.surface.path_quote_style_ctx = @ptrCast(pd);
     const obs = &pd.termio.terminal.observer;
     // Bell: real BELs only (the VT parser excludes OSC terminators).
     obs.onBell = bellCallback;

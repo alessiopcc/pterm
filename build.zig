@@ -1083,6 +1083,18 @@ pub fn build(b: *std.Build) void {
     });
     if (target.result.os.tag == .windows) open_url_mod.linkSystemLibrary("shell32", .{});
 
+    // Files and images on the clipboard, and dropped files, as paths to paste
+    const clipboard_files_mod = createModule(b, .{
+        .root_source_file = b.path("src/platform/clipboard_files.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    if (target.result.os.tag == .windows) clipboard_files_mod.linkSystemLibrary("shell32", .{});
+    surface_mod.addImport("clipboard_files", clipboard_files_mod);
+    app_mod.addImport("clipboard_files", clipboard_files_mod);
+    const clipboard_files_tests = b.addTest(.{ .root_module = clipboard_files_mod });
+    test_step.dependOn(&b.addRunArtifact(clipboard_files_tests).step);
+
     const version_check_mod = createModule(b, .{
         .root_source_file = b.path("src/platform/version_check.zig"),
         .target = target,
