@@ -45,23 +45,44 @@ pub fn styleFor(windows: bool, shell: []const u8, agent_running: bool) QuoteStyl
 }
 
 /// The paths joined by spaces, each quoted when it has characters the
-/// reading program would split on or interpret. Caller owns the result.
+/// reading program would split on or interpret. Paths that can't be pasted
+/// safely (see isPastable) are left out. Caller owns the result.
 pub fn joinPaths(gpa: std.mem.Allocator, paths: []const []const u8, style: QuoteStyle) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
-    for (paths, 0..) |p, i| {
-        if (i > 0) try out.append(gpa, ' ');
+    for (paths) |p| {
+        if (!isPastable(p)) {
+            log.warn("not pasting a path with control characters or invalid UTF-8", .{});
+            continue;
+        }
+        if (out.items.len > 0) try out.append(gpa, ' ');
         try appendQuoted(gpa, &out, p, style);
     }
     return out.toOwnedSlice(gpa);
 }
 
 /// joinPaths plus a trailing space, so paths pasted or dropped one after
-/// another stay separate. Caller owns the result.
+/// another stay separate. error.NothingToPaste when no path is left.
+/// Caller owns the result.
 pub fn pathsForPaste(gpa: std.mem.Allocator, paths: []const []const u8, style: QuoteStyle) ![]u8 {
     const joined = try joinPaths(gpa, paths, style);
     defer gpa.free(joined);
+    if (joined.len == 0) return error.NothingToPaste;
     return std.mem.concat(gpa, u8, &.{ joined, " " });
+}
+
+/// Whether `path` can go to the program as typed text. Unix file names may
+/// hold control characters; no quoting stops a shell's line editor from
+/// acting on them (Ctrl+U erases the opening quote, a newline runs the
+/// line) when bracketed paste is off. Invalid UTF-8 is refused too: some
+/// terminals take a stray 0x9B as a C1 escape.
+fn isPastable(path: []const u8) bool {
+    if (path.len == 0 or !std.unicode.utf8ValidateSlice(path)) return false;
+    var it = std.unicode.Utf8View.initUnchecked(path).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)) return false;
+    }
+    return true;
 }
 
 /// PowerShell takes these as single quotes too (U+2018 to U+201B).
@@ -461,6 +482,22 @@ test "nu quoting uses raw strings, falling back to an escaped one" {
     const t = try joinPaths(gpa, &.{ "C:\\a b\\c.png", "C:\\it's.png", "C:\\it's `x`.png" }, .nu);
     defer gpa.free(t);
     try std.testing.expectEqualStrings("'C:\\a b\\c.png' `C:\\it's.png` \"C:\\\\it's `x`.png\"", t);
+}
+
+test "paths with control characters or invalid UTF-8 are not pasted" {
+    const gpa = std.testing.allocator;
+    const t = try pathsForPaste(gpa, &.{
+        "/tmp/\x15printf MARKER\nignored",
+        "/tmp/ok.png",
+        "/tmp/esc\x1b[201~.png",
+        "/tmp/del\x7f.png",
+        "/tmp/c1\u{9b}.png",
+        "/tmp/bad\xff.png",
+        "/tmp/caf\u{e9}.png",
+    }, .posix);
+    defer gpa.free(t);
+    try std.testing.expectEqualStrings("/tmp/ok.png /tmp/caf\u{e9}.png ", t);
+    try std.testing.expectError(error.NothingToPaste, pathsForPaste(gpa, &.{"/tmp/a\nb"}, .posix));
 }
 
 test "fish quoting escapes backslashes and quotes inside single quotes" {
